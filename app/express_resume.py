@@ -29,9 +29,9 @@ TAVERN_MAX_EXTRA_SEGMENTS = 4
 class TextContinuation:
     """Keep the visible prefix of one reply across new upstream requests."""
 
-    def __init__(self, budget, tool_name, segment_budget):
+    def __init__(self, budget, tool_name, segment_budget, *, transport_instruction=""):
         self.remaining = budget
-        self.tool_name = tool_name
+        self.transport_instruction = transport_instruction or f"通过 {tool_name} 工具的 content 参数输出接下来的正文。"
         self.segment_budget = segment_budget
         self.segments = 0
         self.body = []
@@ -113,17 +113,21 @@ class TextContinuation:
             "automatic_continuation": False,
         }
         cfg.pop("continuation_token", None)
-        contents = [
-            *original_contents,
-            types.Content(role="user", parts=[
-                types.Part(text=(
-                    "下面一段是本轮已发送给读者的正文。沿用原始任务、角色、叙述方式及预设格式，"
-                    "从最后一个字之后接着写。只输出后续正文，不重述前文，不添加续写说明。"
-                    f"沿用原有 {self.tool_name} 工具及其 content 参数。"
-                )),
-                types.Part(text=prefix),
-            ]),
-        ]
+        contents = list(original_contents)
+        if contents and contents[-1].role == "model":
+            # An assistant prefill may already be at the start of the delivered text.
+            last_model = contents[-1]
+            parts = list(last_model.parts or [])
+            prefill = "".join(part.text or "" for part in parts if not part.thought)
+            new_text = prefix.removeprefix(prefill)
+            if new_text:
+                contents[-1] = last_model.model_copy(update={"parts": [*parts, types.Part(text=new_text)]})
+        else:
+            contents.append(types.Content(role="model", parts=[types.Part(text=prefix)]))
+        contents.append(types.Content(role="user", parts=[types.Part(text=(
+            "从上一条正文的最后一个字接着写，延续原有视角、语气和格式。\n"
+            + self.transport_instruction
+        ))]))
         return contents, cfg
 
 

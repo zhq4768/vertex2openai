@@ -829,7 +829,7 @@
                       </label>
                       <textarea id="prefill_instruction" class="field-textarea mono" style="min-height:58px;font-size:12px;" placeholder="留空 = 使用内置默认续写引导语" oninput="onParamChange()"></textarea>
                       <div id="h_pfi" class="help-drawer">
-                        留空即使用内置默认续写引导语（生图模型留空时会自动换用要求输出图片的专用指令）。
+                        用于处理客户端预填充。留空使用内置引导语，生图时使用专用图片指令。上游断流后另开的自动续写按本轮正文工具选用指令。
                         <div><span class="help-code">prefill_instruction</span></div>
                       </div>
                     </div>
@@ -1337,6 +1337,6 @@
   <!-- Toast Host -->
   <div class="toast-host" id="toastHost"></div>
 
-  <script src="/static/app.js?v=key-editor"></script>
+  <script src="/static/app.js?v=record-chars"></script>
 </body>
 </html>

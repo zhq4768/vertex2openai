@@ -728,14 +728,15 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(output.count("data: [DONE]"), 1)
         self.assertEqual([entry["config"]["max_output_tokens"] for entry in outbound], [100000, 32768, 1696])
         for call, prefix in zip(outbound[1:], (first, first + second)):
-            self.assertEqual(call["contents"][:-1], outbound[0]["contents"])
+            self.assertEqual(call["contents"][:-2], outbound[0]["contents"])
+            history, instruction = call["contents"][-2:]
+            self.assertEqual((history.role, instruction.role), ("model", "user"))
+            self.assertEqual([part.text for part in history.parts], [prefix])
             self.assertEqual(
-                call["contents"][-1].parts[0].text,
-                "下面一段是本轮已发送给读者的正文。沿用原始任务、角色、叙述方式及预设格式，"
-                "从最后一个字之后接着写。只输出后续正文，不重述前文，不添加续写说明。"
-                "沿用原有 response_body 工具及其 content 参数。",
+                [part.text for part in instruction.parts],
+                ["从上一条正文的最后一个字接着写，延续原有视角、语气和格式。\n"
+                 "通过 response_body 工具的 content 参数输出接下来的正文。"],
             )
-            self.assertEqual(call["contents"][-1].parts[-1].text, prefix)
             for key in ("tools", "tool_config", "thinking_config"):
                 self.assertEqual(call["config"].get(key), outbound[0]["config"].get(key))
             self.assertNotIn("continuation_token", call["config"])
@@ -744,8 +745,28 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(record["saw_continuation_token"])
         self.assertEqual((record["p_tk"], record["th_tk"], record["out_tk"]), (360, 6, 30))
         self.assertEqual(record["cached_tk"], 36)
+        self.assertEqual(record["out_chars"], len(first + second + third))
+        self.assertEqual([stage["out_chars"] for stage in record["text_segment_usage"]],
+                         [len(first), len(second), len(third)])
         self.assertEqual([(s["segment"], s["output_tokens"], s["usage_status"]) for s in record["text_segment_usage"]],
                          [(1, 10, "reported"), (2, 10, "reported"), (3, 10, "reported")])
+
+    def test_text_followup_extends_a_trailing_model_prefill_without_repeating_it(self):
+        from google.genai import types
+        from express_resume import TextContinuation
+
+        prefill = types.Part(text="The door opened.", thought_signature=b"fixture-signature")
+        previous = types.Content(role="model", parts=[prefill])
+        original = [types.Content(role="user", parts=[types.Part(text="Write the scene.")]), previous]
+        state = TextContinuation(200000, "response_body", 32768)
+        state.accept_text("The door opened. A cold wind blew in.")
+
+        contents, _ = state.next_request(original, {}, 65536)
+
+        self.assertEqual([item.role for item in contents], ["user", "model", "user"])
+        self.assertEqual(contents[0], original[0])
+        self.assertEqual(contents[1].parts, [prefill, types.Part(text=" A cold wind blew in.")])
+        self.assertEqual(original[-1].parts, [prefill])
 
     async def test_text_followup_uses_configured_budget_and_marks_missing_first_stage_usage(self):
         from google.genai import types
@@ -762,9 +783,10 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
                 prompt_token_count=92844, candidates_token_count=16802, thoughts_token_count=1, total_token_count=109647,
             ),
         )
+        first_body = "The first segment was delivered in full to the reader."
+        second_body = " The second segment ends here."
         calls, output = await self.run_stream(
-            [[self.tavern_fragment("The first segment was delivered in full to the reader."), first_end],
-             [self.tavern_fragment(" The second segment ends here."), final]],
+            [[self.tavern_fragment(first_body), first_end], [self.tavern_fragment(second_body), final]],
             output_limit=500000, timings={"express_text_segment_tokens": 49152},
             record_sink=recorder, request_fields=self.tavern_fields(), outbound=outbound, expect_client_builds=1,
         )
@@ -775,6 +797,8 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(s["max_output_tokens"], s["finish_reason"], s["usage_status"]) for s in record["text_segment_usage"]],
                          [(500000, "MALFORMED_FUNCTION_CALL", "missing"), (49152, "STOP", "reported")])
         self.assertEqual(record["out_tk"], 16802)
+        self.assertEqual([stage["out_chars"] for stage in record["text_segment_usage"]],
+                         [len(first_body), len(second_body)])
         self.assertIsNone(record["tps"])
 
     async def test_tavern_text_fallback_stops_on_safety_finish(self):
@@ -881,7 +905,9 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(calls, 2)
                 self.assertNotIn("continuation_token", outbound[1]["config"])
-                self.assertEqual(outbound[1]["contents"][-1].parts[-1].text, first + after_checkpoint)
+                history = outbound[1]["contents"][-2]
+                self.assertEqual(history.role, "model")
+                self.assertEqual(history.parts[0].text, first + after_checkpoint)
                 choices = [choice for line in output.splitlines() if line.startswith("data: {")
                            for choice in json.loads(line[6:]).get("choices", [])]
                 self.assertEqual("".join(choice["delta"].get("content") or "" for choice in choices),
@@ -915,24 +941,35 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
             types.Candidate(index=0, finish_reason="MALFORMED_FUNCTION_CALL"),
         ])
         finished = types.GenerateContentResponse(candidates=[types.Candidate(index=0, finish_reason="STOP")])
-        outbound = []
-        calls, output = await self.run_stream(
-            [
-                [self.tavern_fragment(first, tool_name="compose_reply"), interrupted],
-                [self.tavern_fragment(ending, tool_name="compose_reply"), finished],
-            ],
-            output_limit=100000, model_settings={"synthetic_sandbox_enabled": True},
-            outbound=outbound, expect_client_builds=1,
-        )
-        self.assertEqual(calls, 2)
-        self.assertEqual(outbound[1]["contents"][:-1], outbound[0]["contents"])
-        self.assertIn("compose_reply", outbound[1]["contents"][-1].parts[0].text)
-        self.assertEqual(outbound[1]["contents"][-1].parts[1].text, first)
-        self.assertEqual(outbound[1]["config"]["tools"], outbound[0]["config"]["tools"])
-        chunks = [json.loads(line[6:]) for line in output.splitlines() if line.startswith("data: {")]
-        choices = [choice for chunk in chunks for choice in chunk.get("choices", [])]
-        self.assertEqual("".join(choice["delta"].get("content") or "" for choice in choices), first + ending)
-        self.assertEqual([choice["finish_reason"] for choice in choices if choice["finish_reason"]], ["stop"])
+        reserved_tool = {"type": "function", "function": {"name": "compose_reply", "parameters": {"type": "object"}}}
+        unique_id = SimpleNamespace(hex="0123456789abcdef0123456789abcdef")
+        for name, fields in (
+            ("compose_reply", {}),
+            ("compose_0123456789abcdef01234567", {"tool_choice": "none", "tools": [reserved_tool]}),
+        ):
+            with self.subTest(name=name), patch("synthetic_wrapper.uuid", SimpleNamespace(uuid4=lambda: unique_id)):
+                outbound = []
+                calls, output = await self.run_stream(
+                    [
+                        [self.tavern_fragment(first, tool_name=name), interrupted],
+                        [self.tavern_fragment(ending, tool_name=name), finished],
+                    ],
+                    output_limit=100000, model_settings={"synthetic_sandbox_enabled": True},
+                    outbound=outbound, expect_client_builds=1, request_fields=fields,
+                )
+                self.assertEqual(calls, 2)
+                self.assertEqual(outbound[1]["contents"][:-2], outbound[0]["contents"])
+                instruction = outbound[1]["contents"][-1].parts[0].text
+                self.assertIn(f"call {name} exactly once", instruction)
+                self.assertIn("only the new continuation text in its content string", instruction)
+                self.assertEqual(outbound[1]["contents"][-2].role, "model")
+                self.assertEqual(outbound[1]["contents"][-2].parts[0].text, first)
+                for key in ("tools", "tool_config"):
+                    self.assertEqual(outbound[1]["config"][key], outbound[0]["config"][key])
+                chunks = [json.loads(line[6:]) for line in output.splitlines() if line.startswith("data: {")]
+                choices = [choice for chunk in chunks for choice in chunk.get("choices", [])]
+                self.assertEqual("".join(choice["delta"].get("content") or "" for choice in choices), first + ending)
+                self.assertEqual([choice["finish_reason"] for choice in choices if choice["finish_reason"]], ["stop"])
 
     async def test_tavern_retries_503_and_429_across_token_and_text_continuation(self):
         import httpx
@@ -990,8 +1027,10 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
         text_body = attempts[3]
         self.assertEqual(attempts[3:], [text_body] * 3)
         self.assertNotIn("continuationToken", text_body)
-        self.assertEqual(text_body["contents"][:-1], first_body["contents"])
-        self.assertEqual(text_body["contents"][-1]["parts"][-1]["text"], first)
+        self.assertEqual(text_body["contents"][:-2], first_body["contents"])
+        self.assertEqual(text_body["contents"][-2], {"role": "model", "parts": [{"text": first}]})
+        self.assertEqual(text_body["contents"][-1]["role"], "user")
+        self.assertIn("response_body", text_body["contents"][-1]["parts"][0]["text"])
         self.assertEqual(text_body["tools"], first_body["tools"])
         self.assertEqual(text_body["toolConfig"], first_body["toolConfig"])
         chunks = [json.loads(line[6:]) for line in output.splitlines() if line.startswith("data: {")]

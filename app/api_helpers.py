@@ -67,8 +67,8 @@ from call_tracker import (
 from resumable import DONE_FRAME, is_real_output_frame
 from tag_stop import TagStop
 from synthetic_wrapper import (
-    DEFAULT_SYNTHETIC_TOOL_NAME,
     _BUILTIN_SEARCH_NAMES,
+    build_sandbox_control_instruction,
     extract_synthetic_content,
     is_builtin_search_tool,
     is_malformed_tool_finish,
@@ -1945,20 +1945,20 @@ async def execute_unified_completion(
                             try:
                                 active_stream_cfg = gen_config_dict
                                 text_continuation = None
+                                sandbox_spec = ctx["sandbox_spec"]
                                 declarations = [
                                     declaration for tool in gen_config_dict.get("tools", [])
                                     for declaration in tool.get("function_declarations", [])
-                                ] if synth_tool_name == DEFAULT_SYNTHETIC_TOOL_NAME else []
-                                supports_text_continuation = (
-                                    synth_tool_name == TAVERN_REPLY_TOOL and is_tavern_reply(gen_config_dict)
-                                ) or (
-                                    len(declarations) == 1
-                                    and declarations[0].get("name") == DEFAULT_SYNTHETIC_TOOL_NAME
+                                ] if sandbox_spec.enabled else []
+                                sandbox_text_only = (
+                                    sandbox_spec.enabled and not sandbox_spec.real_tool_names
+                                    and len(declarations) == 1 and declarations[0].get("name") == synth_tool_name
                                 )
+                                tavern_text_only = synth_tool_name == TAVERN_REPLY_TOOL and is_tavern_reply(gen_config_dict)
                                 has_mixed_tools = (gen_config_dict.get("tool_config") or {}).get(
                                     "include_server_side_tool_invocations", False)
                                 if (
-                                    supports_text_continuation
+                                    (tavern_text_only or sandbox_text_only)
                                     and not has_mixed_tools
                                     and (exp_req_obj.n or 1) == 1
                                     and (gen_config_dict.get("max_output_tokens") or 0) > NATIVE_STREAM_BUDGET
@@ -1967,6 +1967,10 @@ async def execute_unified_completion(
                                     text_continuation = TextContinuation(
                                         gen_config_dict["max_output_tokens"], synth_tool_name,
                                         app_state.get_generation_timing("express_text_segment_tokens"),
+                                        transport_instruction=(
+                                            build_sandbox_control_instruction(synth_tool_name, has_prefill=True)
+                                            if sandbox_text_only else ""
+                                        ),
                                     )
                                 previous_usage = (0, 0, 0, 0)
                                 previous_cached = 0
@@ -2329,6 +2333,7 @@ async def execute_unified_completion(
                                                 "segment": text_continuation.segments + 1,
                                                 "max_output_tokens": active_stream_cfg.get("max_output_tokens"),
                                                 "finish_reason": end_reason,
+                                                "out_chars": sum(map(len, text_continuation.body[text_continuation.segment_start:])),
                                                 "usage_status": usage_status,
                                                 "prompt_tokens": p_tk, "thoughts_tokens": th_tk,
                                                 "output_tokens": out_tk, "total_tokens": total_tk,

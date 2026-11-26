@@ -2151,9 +2151,10 @@
     const segments = Array.isArray(r.text_segment_usage) ? r.text_segment_usage : [];
     if (r.text_continuation_segments > 0 || segments.some(s => s.usage_status !== "reported")) {
       for (const s of segments) {
+        const chars = Number.isInteger(s.out_chars) ? ` · 新增正文 ${fmtNum(s.out_chars)} 字符` : "";
         const usage = s.usage_status === "missing" ? "上游未回传用量" :
           `输入 ${fmtNum(s.prompt_tokens)} · 思考 ${fmtNum(s.thoughts_tokens)} · 正文 ${fmtNum(s.output_tokens)} · 总计 ${fmtNum(s.total_tokens)}${s.usage_status === "partial" ? "（部分回传）" : ""}`;
-        rows.push(`第 ${fmtNum(s.segment)} 段 · ${budget(s.max_output_tokens)} · ${escHtml(s.finish_reason || "无结束状态")} · ${usage}`);
+        rows.push(`第 ${fmtNum(s.segment)} 段 · ${budget(s.max_output_tokens)} · ${escHtml(s.finish_reason || "无结束状态")}${chars} · ${usage}`);
       }
     }
     return `<div class="record-detail-text">${rows.map(row => `<div>${row}</div>`).join("")}</div>`;
@@ -2176,7 +2177,9 @@
       const cachedTk = Number(r.cached_tk || 0);
       const thTk = Number(r.th_tk || 0);
       const outTk = Number(r.out_tk || 0);
+      const outChars = Number(r.out_chars || 0);
       const totTk = pTk + thTk + outTk;
+      const outputMetrics = [outChars > 0 ? `${fmtNum(outChars)} 字符` : "", totTk > 0 ? `${fmtTok(totTk)} tk` : ""].filter(Boolean);
       const cachePct = Number(r.cache_pct || (pTk > 0 && cachedTk > 0 ? ((cachedTk / pTk) * 100) : 0));
       const dotColor = r.group === "ok" ? "var(--success)" : (r.group === "cancel" ? "var(--text-muted)" : "var(--danger)");
 
@@ -2235,7 +2238,7 @@
             </div>
             <div class="record-right num">
               <span>${totalT.toFixed(2)}s</span>
-              <span>${totTk > 0 ? fmtTok(totTk) + " tk" : (r.out_chars > 0 ? fmtNum(r.out_chars) + " 字" : "—")}</span>
+              <span>${outputMetrics.join(" · ") || "—"}</span>
               <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" style="transform:${isOpen ? "rotate(180deg)" : "none"};transition:transform .16s;"><polyline points="6 9 12 15 18 9"/></svg>
             </div>
           </button>
