@@ -622,6 +622,8 @@
      3. CHANNEL, EXPRESS KEY POOL & COOKIE
      ===================================================================== */
   let KEYS = [];
+  let keySave = Promise.resolve();
+  let keyRevision = 0;
   let activeMode = "api_key";
   let cookieConfigured = false;
   let cookieProjectId = "";
@@ -759,6 +761,28 @@
     return `<span class="pill warning">待探测</span>`;
   }
 
+  const MASKED_KEY = "••••••••••••••••••••••••";
+
+  function keyRow(i) {
+    return document.querySelector(`#keyPoolList [data-key-idx="${i}"]`);
+  }
+
+  function updateKeyField(i) {
+    const row = keyRow(i);
+    const rec = KEYS[i];
+    const editing = !rec.key || rec._editing;
+    const input = row.querySelector(".k-key-edit");
+    const display = row.querySelector(".k-key-display");
+    const eye = row.querySelector(".key-eye");
+    input.hidden = !editing;
+    display.hidden = Boolean(editing);
+    eye.hidden = Boolean(editing);
+    row.querySelector(".k-key-edit-btn").hidden = Boolean(editing);
+    display.value = rec._show ? rec.key : MASKED_KEY;
+    eye.setAttribute("aria-pressed", String(Boolean(rec._show)));
+    return input;
+  }
+
   function renderKeys() {
     const validKeys = KEYS.filter((k) => k.key);
     const enabledCount = validKeys.filter((k) => k.enabled !== false).length;
@@ -776,6 +800,7 @@
 
     box.innerHTML = KEYS.map((rec, i) => {
       const enabled = rec.enabled !== false;
+      const editing = !rec.key || rec._editing;
       const detStr = rec.detected_at ? `探测于 ${new Date(rec.detected_at * 1000).toLocaleString()}` : "";
       const hits = Number(rec.hits || 0);
       const fpHint = rec.key_fp ? `SHA-256 指纹 ${rec.key_fp}…（SQLite 持久化计数）` : "尚未保存";
@@ -789,15 +814,17 @@
             <div class="key-main-group">
               <span class="pill primary num" style="min-width:34px;justify-content:center;">#${i + 1}</span>
               <div class="key-input-wrap">
-                <input class="field-input k-key" type="${rec._show ? "text" : "password"}" value="${escHtml(rec.key || "")}" placeholder="粘贴 Express API Key（移开焦点或回车自动保存）" onchange="onKeyFieldChange(${i})" onkeydown="if(event.key==='Enter'){this.blur();}" />
-                <button class="key-eye" type="button" onclick="toggleKeyVis(${i})" aria-label="显示或隐藏 Key">
+                <input class="field-input k-key-display" type="text" readonly autocomplete="off" aria-label="Express API Key #${i + 1}" value="${escHtml(rec._show ? rec.key : MASKED_KEY)}" ${editing ? "hidden" : ""} />
+                <input class="field-input k-key-edit" type="text" autocomplete="off" spellcheck="false" autocapitalize="off" aria-label="编辑 Express API Key #${i + 1}" value="${escHtml(rec._draft || "")}" placeholder="粘贴 Express API Key（移开焦点或回车保存）" ${editing ? "" : "hidden"} oninput="onKeyDraftInput(event, ${i})" onblur="finishKeyEdit(${i})" onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();} if(event.key==='Escape'){cancelKeyEdit(${i}, this);}" />
+                <button class="key-eye" type="button" onclick="toggleKeyVis(${i})" aria-label="显示或隐藏 Key" aria-pressed="${Boolean(rec._show)}" ${editing ? "hidden" : ""}>
                   <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
                 </button>
               </div>
             </div>
             <div class="key-actions-group">
+              <button class="btn btn-ghost btn-sm k-key-edit-btn" type="button" onclick="beginKeyEdit(${i})" ${editing ? "hidden" : ""}>更换</button>
               <label class="switch" title="启用或停用此 Key">
-                <input type="checkbox" class="k-enabled" ${enabled ? "checked" : ""} onchange="onKeyFieldChange(${i})" />
+                <input type="checkbox" class="k-enabled" ${enabled ? "checked" : ""} onchange="onKeyFieldChange(event, ${i})" />
                 <span class="switch-track"></span>
               </label>
               <button class="btn btn-ghost btn-sm" type="button" onclick="probeOneKey(${i})">
@@ -816,7 +843,7 @@
           <div class="key-row-bottom">
             <div class="key-main-group">
               <span style="font-size:12px;color:var(--text-muted);font-weight:600;white-space:nowrap;">Project ID</span>
-              <input class="field-input mono k-project" style="padding:6px 10px;font-size:12.5px;" value="${escHtml(rec.project_id || "")}" placeholder="留空 = 自动探测获取" onchange="onKeyFieldChange(${i})" onkeydown="if(event.key==='Enter'){this.blur();}" />
+              <input class="field-input mono k-project" style="padding:6px 10px;font-size:12.5px;" autocomplete="off" value="${escHtml(rec.project_id || "")}" placeholder="留空 = 自动探测获取" onchange="onKeyFieldChange(event, ${i})" onkeydown="if(event.key==='Enter'){this.blur();}" />
             </div>
             <div class="key-actions-group">
               ${keySrcPill(rec)}
@@ -834,20 +861,6 @@
     syncLabTargetOptions();
   }
 
-  function syncKeysFromDom() {
-    document.querySelectorAll("#keyPoolList [data-key-idx]").forEach((row) => {
-      const i = Number(row.dataset.keyIdx);
-      if (!KEYS[i]) return;
-      KEYS[i].key = row.querySelector(".k-key").value.trim();
-      const pid = row.querySelector(".k-project").value.trim();
-      if (pid !== (KEYS[i].project_id || "")) {
-        KEYS[i].project_id = pid;
-        KEYS[i].project_source = pid ? "manual" : "";
-      }
-      KEYS[i].enabled = row.querySelector(".k-enabled").checked;
-    });
-  }
-
   function cleanKeyPayload(list) {
     return list.filter((r) => r.key).map((r) => ({
       key: r.key,
@@ -859,124 +872,156 @@
     }));
   }
 
-  function mergeServerKeys(serverKeys, emptyRows) {
-    const showMap = {};
-    const msgMap = {};
-    KEYS.forEach((k) => {
-      if (k.key) {
-        showMap[k.key] = Boolean(k._show);
-        if (k._msg) msgMap[k.key] = { msg: k._msg, ok: k._msg_ok };
-      }
-    });
-    KEYS = (serverKeys || []).map((x) => {
-      const item = Object.assign({}, x);
-      item._show = Boolean(showMap[item.key]);
-      if (msgMap[item.key]) {
-        item._msg = msgMap[item.key].msg;
-        item._msg_ok = msgMap[item.key].ok;
-      }
-      return item;
-    }).concat(emptyRows || []);
+  function mergeServerKeys(serverKeys) {
+    const editor = document.activeElement;
+    const focusedRow = editor?.matches("#keyPoolList .k-key-edit") ? editor.closest("[data-key-idx]") : null;
+    const focusedRecord = focusedRow ? KEYS[Number(focusedRow.dataset.keyIdx)] : null;
+    // Chromium can fire blur as a focused input is removed during rendering.
+    if (focusedRecord) editor.onblur = null;
+    const previous = new Map(KEYS.filter((k) => k.key).map((k) => [k.key, k]));
+    KEYS = (serverKeys || []).map((x) => ({ ...previous.get(x.key), ...x })).concat(KEYS.filter((r) => !r.key));
     renderKeys();
-  }
-
-  async function autoSaveExpressKeys(customMsg) {
-    syncKeysFromDom();
-    const emptyRows = KEYS.filter((r) => !r.key);
-    const payload = cleanKeyPayload(KEYS);
-    try {
-      const r = await apiFetch("/api/express-keys", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ keys: payload })
-      });
-      const d = await r.json().catch(() => ({}));
-      if (r.ok) {
-        mergeServerKeys(d.keys || [], emptyRows);
-        showToast(customMsg || `已自动保存（共 ${payload.length} 把有效 Key）`);
-        scheduleLabInspect();
-        if (payload.some((k) => !k.project_id)) {
-          setTimeout(loadExpressKeysQuiet, 2400);
-        }
-      } else {
-        showToast(d.error || "自动保存失败");
+    if (focusedRecord) {
+      const i = KEYS.findIndex((rec) => focusedRecord.key ? rec.key === focusedRecord.key : rec === focusedRecord);
+      if (i !== -1) {
+        const input = keyRow(i).querySelector(".k-key-edit");
+        input.focus({ preventScroll: true });
+        input.setSelectionRange(editor.selectionStart, editor.selectionEnd);
       }
-    } catch (e) {
-      showToast("网络请求失败");
     }
   }
 
+  function autoSaveExpressKeys(customMsg) {
+    const revision = ++keyRevision;
+    const payload = cleanKeyPayload(KEYS);
+    keySave = keySave.then(async () => {
+      try {
+        const r = await apiFetch("/api/express-keys", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ keys: payload })
+        });
+        const d = await r.json().catch(() => ({}));
+        if (revision !== keyRevision) return;
+        if (d.keys) mergeServerKeys(d.keys);
+        if (r.ok) {
+          showToast(customMsg || `已自动保存（共 ${payload.length} 把有效 Key）`);
+          scheduleLabInspect();
+          if (payload.some((k) => !k.project_id)) setTimeout(loadExpressKeysQuiet, 2400);
+        } else {
+          showToast(d.error || "自动保存失败");
+        }
+      } catch (e) {
+        showToast("网络请求失败");
+      }
+    });
+    return keySave;
+  }
+
   async function loadExpressKeys() {
+    const revision = keyRevision;
+    await keySave;
     try {
       const r = await apiFetch("/api/express-keys");
       if (!r.ok) return;
       const d = await r.json();
-      mergeServerKeys(d.keys || [], []);
+      if (revision === keyRevision && !$("keyPoolList").contains(document.activeElement)) {
+        mergeServerKeys(d.keys);
+      }
     } catch (e) {}
   }
 
   async function loadExpressKeysQuiet() {
-    try {
-      // 若用户正在编辑输入框则暂不覆盖 DOM
-      const ae = document.activeElement;
-      if (ae && $("keyPoolList") && $("keyPoolList").contains(ae)) return;
-      syncKeysFromDom();
-      const emptyRows = KEYS.filter((r) => !r.key);
-      const r = await apiFetch("/api/express-keys");
-      if (!r.ok) return;
-      const d = await r.json();
-      mergeServerKeys(d.keys || [], emptyRows);
-    } catch (e) {}
+    if (!$("keyPoolList").contains(document.activeElement)) await loadExpressKeys();
   }
 
   window.toggleKeyVis = function (i) {
-    syncKeysFromDom();
-    if (KEYS[i]) { KEYS[i]._show = !KEYS[i]._show; renderKeys(); }
+    KEYS[i]._show = !KEYS[i]._show;
+    updateKeyField(i);
   };
 
-  window.onKeyFieldChange = async function (i) {
-    syncKeysFromDom();
-    if (!KEYS[i] || !KEYS[i].key) return;
-    await autoSaveExpressKeys();
+  window.beginKeyEdit = function (i) {
+    KEYS[i]._editing = true;
+    const input = updateKeyField(i);
+    input.value = KEYS[i]._draft || "";
+    input.focus();
+  };
+
+  window.onKeyDraftInput = function (event, i) {
+    const rec = KEYS[i];
+    if (event.isTrusted && (rec._editing || !rec.key)) rec._draft = event.target.value;
+  };
+
+  window.finishKeyEdit = function (i) {
+    const rec = KEYS[i];
+    const next = (rec._draft || "").trim();
+    const changed = Boolean(next && next !== rec.key);
+    rec._editing = false;
+    rec._draft = "";
+    if (changed) {
+      rec.key = next;
+      rec.key_fp = "";
+      rec.hits = 0;
+      rec._show = false;
+      rec._msg = "";
+    }
+    updateKeyField(i).value = "";
+    if (changed) return autoSaveExpressKeys();
+  };
+
+  window.cancelKeyEdit = function (i, input) {
+    KEYS[i]._draft = "";
+    input.blur();
+  };
+
+  window.onKeyFieldChange = function (event, i) {
+    if (!event.isTrusted) return;
+    const rec = KEYS[i];
+    const field = event.target;
+    if (field.classList.contains("k-enabled")) {
+      rec.enabled = field.checked;
+    } else {
+      const pid = field.value.trim();
+      if (pid === (rec.project_id || "")) return;
+      rec.project_id = pid;
+      rec.project_source = pid ? "manual" : "";
+    }
+    if (rec.key) return autoSaveExpressKeys();
   };
 
   window.addKeyRow = function () {
-    syncKeysFromDom();
-    KEYS.push({ key: "", project_id: "", project_source: "", enabled: true, hits: 0, _show: true });
+    KEYS.push({ key: "", project_id: "", project_source: "", enabled: true, hits: 0 });
     renderKeys();
-    const inputs = document.querySelectorAll("#keyPoolList .k-key");
-    if (inputs.length > 0) inputs[inputs.length - 1].focus();
+    keyRow(KEYS.length - 1).querySelector(".k-key-edit").focus();
   };
 
   window.removeKeyRow = async function (i) {
-    syncKeysFromDom();
     const hadKey = Boolean(KEYS[i] && KEYS[i].key);
     KEYS.splice(i, 1);
-    if (!hadKey) { renderKeys(); return; }
-    await autoSaveExpressKeys("已删除 Key 并自动保存（历史命中保留于指纹库）");
+    renderKeys();
+    if (hadKey) await autoSaveExpressKeys("已删除 Key 并自动保存（历史命中保留于指纹库）");
   };
 
   window.probeOneKey = async function (i) {
-    syncKeysFromDom();
     const rec = KEYS[i];
     if (!rec || !rec.key) { showToast("请先在该行填入 Express API Key"); return; }
     const targetKey = rec.key;
-    const emptyRows = KEYS.filter((r) => !r.key);
-    const payload = cleanKeyPayload(KEYS);
-    showToast("正在自动保存并探测归属项目…");
+    const revision = keyRevision;
+    await keySave;
+    if (!KEYS.some((row) => row.key === targetKey)) return;
+    showToast("正在探测归属项目…");
     try {
       const r = await apiFetch("/api/express-keys/probe", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ key: targetKey, force: true, keys: payload })
+        body: JSON.stringify({ key: targetKey, force: true })
       });
       const d = await r.json().catch(() => ({}));
       if (!r.ok) { showToast(d.error || "探测失败"); return; }
       const res = (d.results || [])[0] || {};
-      mergeServerKeys(d.keys || [], emptyRows);
       const hit = KEYS.find((x) => x.key === targetKey);
       if (hit) { hit._msg = res.message || ""; hit._msg_ok = Boolean(res.ok); }
-      renderKeys();
+      if (revision === keyRevision) mergeServerKeys(d.keys);
       showToast(res.ok ? `探测成功：${res.project_id || "已识别"}` : `Key 已保存，探测未果：${res.message || "请手动填写项目"}`);
     } catch (e) {
       showToast("网络请求失败");
@@ -984,26 +1029,24 @@
   };
 
   window.probeAllKeys = async function () {
-    syncKeysFromDom();
-    const emptyRows = KEYS.filter((r) => !r.key);
-    const payload = cleanKeyPayload(KEYS);
-    if (!payload.length) { showToast("请先至少添加一个 Express API Key"); return; }
-    showToast("正在自动保存并探测全部 Key…");
+    const revision = keyRevision;
+    await keySave;
+    if (!KEYS.some((row) => row.key)) { showToast("请先至少添加一个 Express API Key"); return; }
+    showToast("正在探测全部 Key…");
     try {
       const r = await apiFetch("/api/express-keys/probe", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ all: true, force: true, keys: payload })
+        body: JSON.stringify({ all: true, force: true })
       });
       const d = await r.json().catch(() => ({}));
       if (!r.ok) { showToast(d.error || "探测失败"); return; }
       const results = d.results || [];
-      mergeServerKeys(d.keys || [], emptyRows);
       results.forEach((res) => {
         const hit = KEYS.find((x) => x.key === res.key);
         if (hit) { hit._msg = res.message || ""; hit._msg_ok = Boolean(res.ok); }
       });
-      renderKeys();
+      if (revision === keyRevision) mergeServerKeys(d.keys);
       showToast(`已完成探测：成功 ${results.filter((x) => x.ok).length} / ${results.length}`);
     } catch (e) {
       showToast("网络请求失败");
@@ -1610,7 +1653,6 @@
   };
 
   window.testKeyDirect = async function (i) {
-    syncKeysFromDom();
     const rec = KEYS[i];
     if (!rec || !rec.key) {
       showToast("请先在该行填入 Express API Key");

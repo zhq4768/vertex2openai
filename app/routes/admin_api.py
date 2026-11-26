@@ -375,6 +375,22 @@ def _refresh_key_manager(request: Request) -> None:
         mgr.refresh_keys()
 
 
+def _contains_dashboard_password(records: list) -> bool:
+    password = config.API_KEY.strip()
+    if not password:
+        return False
+    return any(
+        str((rec.get("key") if isinstance(rec, dict) else rec) or "").strip() == password
+        for rec in records
+    )
+
+
+def _dashboard_password_as_key_error() -> JSONResponse:
+    payload = _express_keys_payload()
+    payload["error"] = "检测到控制台登录口令，请填写 Express API Key。"
+    return JSONResponse(status_code=400, content=payload)
+
+
 @router.get("/api/express-keys")
 async def list_express_keys(_auth: bool = Depends(require_auth)):
     return JSONResponse(content=_express_keys_payload())
@@ -384,6 +400,8 @@ async def list_express_keys(_auth: bool = Depends(require_auth)):
 async def save_express_keys(body: ExpressKeysBody, request: Request, _auth: bool = Depends(require_auth)):
     if not isinstance(body.keys, list):
         return JSONResponse(status_code=400, content={"error": "keys 必须是数组。"})
+    if _contains_dashboard_password(body.keys):
+        return _dashboard_password_as_key_error()
     saved = app_state.set_express_keys(body.keys)
     _refresh_key_manager(request)
     pending = [r["key"] for r in saved if not r.get("project_id")]
@@ -396,7 +414,11 @@ async def save_express_keys(body: ExpressKeysBody, request: Request, _auth: bool
 
 @router.post("/api/express-keys/probe")
 async def probe_express_keys(body: ProbeBody, request: Request, _auth: bool = Depends(require_auth)):
-    if isinstance(body.keys, list) and len(body.keys) > 0:
+    if _contains_dashboard_password(body.keys or []) or _contains_dashboard_password([body.key]):
+        return _dashboard_password_as_key_error()
+    if body.all and not body.keys and _contains_dashboard_password(app_state.get_express_keys()):
+        return _dashboard_password_as_key_error()
+    if body.keys:
         app_state.set_express_keys(body.keys)
         _refresh_key_manager(request)
 

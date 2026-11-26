@@ -1020,6 +1020,47 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RouteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_dashboard_password_cannot_be_saved_or_probed_as_express_key(self):
+        import tempfile
+        from unittest.mock import AsyncMock
+
+        import httpx
+        import main
+        import runtime_state
+        from routes import admin_api
+
+        password = "offline-dashboard-password"
+        records = [{"key": "fixture-express-key", "project_id": "fixture-project"}]
+        with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+            state_file = str(Path(temp) / "web_state.json")
+            with patch.object(runtime_state, "STATE_FILE", state_file):
+                state = runtime_state.AppState()
+                with patch.object(admin_api, "app_state", state), \
+                     patch.object(main.config, "API_KEY", password), \
+                     patch.object(admin_api.express_key_probe, "probe_all", new_callable=AsyncMock) as probe_all, \
+                     patch.object(admin_api.express_key_probe, "probe_and_store", new_callable=AsyncMock) as probe_single:
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=main.app), base_url="http://offline",
+                    ) as client:
+                        self.assertEqual((await client.post("/api/login", json={"password": password})).status_code, 200)
+                        route = "/api/express-keys"
+                        self.assertEqual((await client.post(route, json={"keys": records})).status_code, 200)
+                        for path, payload in (
+                            (route, {"keys": [{"key": f" {password} "}]}),
+                            (route, {"keys": [password]}),
+                            (route + "/probe", {"all": True, "keys": [password]}),
+                            (route + "/probe", {"key": password, "keys": []}),
+                        ):
+                            with self.subTest(path=path):
+                                response = await client.post(path, json=payload)
+                                self.assertEqual(response.status_code, 400)
+                                self.assertEqual(response.json()["keys"][0]["key"], records[0]["key"])
+                        self.assertEqual(runtime_state.AppState().get_express_keys()[0]["key"], records[0]["key"])
+                        state.set_express_keys([password])
+                        self.assertEqual((await client.post(route + "/probe", json={"all": True})).status_code, 400)
+                        probe_all.assert_not_called()
+                        probe_single.assert_not_called()
+
     async def test_dashboard_persists_only_valid_stream_deadlines(self):
         import tempfile
 
