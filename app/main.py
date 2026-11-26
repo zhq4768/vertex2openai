@@ -751,6 +751,16 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               </div>
 
               <div class="set-row">
+                <span class="set-lbl">正文标签截停<span class="helpq" onclick="hlp(this,'h_tagstop')">?</span></span>
+              </div>
+              <div class="grid grid-cols-3 gap-2">
+                <label class="text-xs">标签名<input id="tag_stop_name" class="inp mt-1" maxlength="64" placeholder="留空关闭"></label>
+                <label class="text-xs">完整出现次数<input id="tag_stop_count" class="inp mt-1" type="number" min="1" max="999" step="1"></label>
+                <label class="text-xs">豁免标签<input id="tag_stop_exempt" class="inp mt-1" maxlength="64" placeholder="可留空"></label>
+              </div>
+              <div id="h_tagstop" class="helpbox">适用于开启流式传输的单候选文本请求，可与 compose_reply 一起使用。只统计正文内大小写一致、无属性的完整标签对，原生思考和豁免块里的标签不计数。保留命中的结束标签，丢弃后续正文，包括写在后面的变量更新。带客户端工具或结构化输出的请求跳过此规则。</div>
+
+              <div class="set-row">
                 <span class="set-lbl">预填充兼容模式<span class="helpq" onclick="hlp(this,'h_pfm')">?</span></span>
                 <select id="prefill_mode" class="inp" style="width:160px">
                   <option value="smart">智能并入（默认）</option>
@@ -771,7 +781,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 <span class="set-lbl">预填充时自动压制原生思考<span class="helpq" onclick="hlp(this,'h_pst')">?</span></span>
                 <label class="switch"><input type="checkbox" id="prefill_suppress_thinking"><span class="slider"></span></label>
               </div>
-              <div id="h_pst" class="helpbox">检测到请求末尾带预填充时，自动将模型的原生思考压到最低并不回传，让预设自带的思维链接管。</div>
+              <div id="h_pst" class="helpbox">跟随请求模式下，末尾带预填充且客户端没有显式指定思考档位时，将原生思考压到最低并隐藏思考内容。</div>
               <input type="checkbox" id="prefill_cot_guard" class="hidden" checked>
 
               <details class="adv-box mt-3">
@@ -813,6 +823,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <div><div class="lbl mb-1.5">top_p</div><input id="default_top_p" type="number" step="0.05" class="inp" placeholder="默认"></div>
               <div><div class="lbl mb-1.5">max_tokens</div><input id="default_max_tokens" type="number" class="inp" placeholder="默认"></div>
             </div>
+            <div class="set-row mt-3 pt-3 border-t divider-line">
+              <span class="set-lbl">Express 假流式／非流式超长输出<span class="helpq" onclick="hlp(this,'h_unary_decode')">?</span></span>
+              <label class="switch"><input type="checkbox" id="express_unary_long_decode"><span class="slider"></span></label>
+            </div>
+            <div id="h_unary_decode" class="helpbox">Gemini 4 的输出预算超过单段上限时，由 Google SDK 自动续接。用上方 max_tokens 设输出预算，客户端显式值优先。假流式等待时发送心跳，正文在 Google 生成完成后返回。Cookie 通道仍按单段限幅。</div>
             <div class="set-row mt-3 pt-3 border-t divider-line">
               <span class="set-lbl">采样参数下发策略<span class="helpq" onclick="hlp(this,'h_sp')">?</span></span>
               <select id="sampling_policy" class="inp" style="max-width:165px">
@@ -931,8 +946,18 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <span class="code-tag">Retry &amp; Fallback</span>
             </div>
             <div class="grid grid-cols-2 gap-3 mb-2">
-              <div><div class="lbl mb-1.5">最大重试次数</div><input id="retry_max" type="number" class="inp"></div>
-              <div><div class="lbl mb-1.5">退避间隔（秒）</div><input id="retry_backoff_seconds" type="number" step="0.5" class="inp"></div>
+              <div><div class="lbl mb-1.5">常规重试次数</div><input id="retry_max" type="number" class="inp"></div>
+              <div><div class="lbl mb-1.5">常规退避间隔（秒）</div><input id="retry_backoff_seconds" type="number" step="0.5" class="inp"></div>
+            </div>
+            <div class="grid grid-cols-2 gap-3 mb-2">
+              <div><label class="lbl mb-1.5" for="express_resume_retry_max">Express 续传重试次数</label><input id="express_resume_retry_max" data-generation-timing type="number" class="inp" min="0" max="20" step="1" required></div>
+              <div><label class="lbl mb-1.5" for="express_resume_retry_seconds">Express 续传首次重试间隔（秒）</label><input id="express_resume_retry_seconds" data-generation-timing type="number" class="inp" min="0" max="300" step="1" required></div>
+            </div>
+            <div class="cb-hint mb-2">429 / 503 时按检查点或续写段计数。503 遇到过期或缺失的检查点时，可在支持的正文流里从已输出正文继续。0 次关闭错误重试。上游要求等待更久时，以其返回的等待时间为准，自动等待最长 300 秒。</div>
+            <div class="mb-2">
+              <label class="lbl mb-1.5" for="express_text_segment_tokens">Express 正文续写单段上限（tokens）</label>
+              <input id="express_text_segment_tokens" data-generation-timing type="number" class="inp" min="1024" max="65536" step="1" required>
+              <div class="cb-hint">默认 32,768。仅用于中断后带前文发起的新一段请求，也受剩余总预算限制。</div>
             </div>
             <div class="set-row pt-2.5 border-t divider-line">
               <span class="set-lbl">允许跨通道兜底重试（Key ↔ Cookie）<span class="helpq" onclick="hlp(this,'h_ccf')">?</span></span>
@@ -971,16 +996,74 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <span class="set-lbl text-muted" style="font-size:12.5px">└ 假流式心跳间隔（秒）</span>
               <input id="fake_streaming_interval" type="number" step="0.5" class="inp inp-sm">
             </div>
+            <div class="set-row">
+              <span class="set-lbl"><label for="express_stream_timeout_minutes">Express 真流式请求期限（分钟）</label><span class="helpq" onclick="hlp(this,'h_express_stream_timeout')">?</span></span>
+              <input id="express_stream_timeout_minutes" data-generation-timing type="number" min="1" max="240" step="1" required class="inp inp-sm">
+            </div>
+            <div id="h_express_stream_timeout" class="helpbox">默认 10 分钟。保存后对新的 Express 真流式请求生效，同时调整代理的 HTTP 等待时间和发给 Google 的 <code>X-Server-Timeout</code>。实际生成时限仍受 Google 端点约束。</div>
+            <details class="adv-box" open>
+              <summary>假流式、非流式与 Cookie 期限</summary>
+              <div class="set-row">
+                <label for="express_fake_stream_timeout_minutes" class="set-lbl">Express 假流式请求期限（分钟）</label>
+                <input id="express_fake_stream_timeout_minutes" data-generation-timing type="number" min="1" max="240" step="1" required class="inp inp-sm">
+              </div>
+              <div class="set-row">
+                <label for="express_unary_timeout_minutes" class="set-lbl">Express 非流式请求期限（分钟）</label>
+                <input id="express_unary_timeout_minutes" data-generation-timing type="number" min="1" max="240" step="1" required class="inp inp-sm">
+              </div>
+              <div class="set-row">
+                <span class="set-lbl"><label for="express_unary_long_decode_timeout_minutes">Express 超长一元请求期限（分钟）</label><span class="helpq" onclick="hlp(this,'h_unary_deadline')">?</span></span>
+                <input id="express_unary_long_decode_timeout_minutes" data-generation-timing type="number" min="1" max="240" step="1" required class="inp inp-sm">
+              </div>
+              <div id="h_unary_deadline" class="helpbox">开启模型的超长输出功能、且输出预算超过单段上限时，假流式和非流式都用这一项设置上游请求期限。</div>
+              <div class="set-row">
+                <span class="set-lbl"><label for="cookie_read_timeout_minutes">Cookie 上游读取超时（分钟）</label><span class="helpq" onclick="hlp(this,'h_cookie_read')">?</span></span>
+                <input id="cookie_read_timeout_minutes" data-generation-timing type="number" min="1" max="240" step="1" required class="inp inp-sm">
+              </div>
+              <div id="h_cookie_read" class="helpbox">适用于 Cookie 通道。按两次收到数据之间的空闲时间计时。</div>
+              <div class="set-row">
+                <span class="set-lbl"><label for="unary_buffer_wait_minutes">普通非流式缓冲等待（分钟）</label><span class="helpq" onclick="hlp(this,'h_json_wait')">?</span></span>
+                <input id="unary_buffer_wait_minutes" data-generation-timing type="number" min="1" max="240" step="1" required class="inp inp-sm">
+              </div>
+              <div id="h_json_wait" class="helpbox">开启弱网缓冲时，等待普通非流式完整回复的总时长。调长上游期限时，可同步调长这一项。</div>
+              <div class="set-row">
+                <span class="set-lbl"><label for="express_unary_wait_minutes">Express 超长非流式缓冲等待（分钟）</label><span class="helpq" onclick="hlp(this,'h_unary_wait')">?</span></span>
+                <input id="express_unary_wait_minutes" data-generation-timing type="number" min="1" max="240" step="1" required class="inp inp-sm">
+              </div>
+              <div id="h_unary_wait" class="helpbox">开启弱网缓冲时，等待符合超长一元条件的 Express 非流式完整回复的总时长。</div>
+            </details>
 
             <div class="set-row">
               <span class="set-lbl">弱网可靠续传缓冲 <span class="code-tag">resumable</span><span class="helpq" onclick="hlp(this,'h_rsm')">?</span></span>
               <label class="switch"><input type="checkbox" id="resumable_enabled"><span class="slider"></span></label>
             </div>
-            <div id="h_rsm" class="helpbox">将上游回复写入带序号内存缓冲区，客户端断网重连可凭 <code>Last-Event-ID</code> 或 <code>?resume_from=</code> 无损续传；首包产出前若前端主动停止，后台 1.5s 内立即止损取消。</div>
+            <div id="h_rsm" class="helpbox">将上游回复写入带序号内存缓冲区。客户端断网重连可凭 <code>Last-Event-ID</code> 或 <code>?resume_from=</code> 继续接收。</div>
+            <div class="set-row">
+              <span class="set-lbl"><label for="resumable_disconnect_grace_seconds">出字前断连宽限（秒）</label><span class="helpq" onclick="hlp(this,'h_disconnect_grace')">?</span></span>
+              <input id="resumable_disconnect_grace_seconds" data-generation-timing type="number" min="0" max="300" step="any" required class="inp inp-sm">
+            </div>
+            <div id="h_disconnect_grace" class="helpbox">没有生成内容时，最后一个读取者断开后仍允许重连的时间。设为 0 会立即取消后台生成。</div>
+            <div class="set-row">
+              <span class="set-lbl"><label for="resumable_active_timeout_minutes">断连后未完成任务最长保留（分钟）</label><span class="helpq" onclick="hlp(this,'h_active_timeout')">?</span></span>
+              <input id="resumable_active_timeout_minutes" data-generation-timing type="number" min="0" max="1440" step="1" required class="inp inp-sm">
+            </div>
+            <div id="h_active_timeout" class="helpbox">无人读取时，清理超过指定生成总时长的后台任务。填 0 自动采用缓冲保留时长的 4 倍，至少 30 分钟。</div>
             <div class="set-row">
               <span class="set-lbl text-muted" style="font-size:12.5px">└ 续传缓冲保留时长（秒）</span>
               <input id="resumable_ttl_seconds" type="number" step="60" class="inp inp-sm">
             </div>
+            <details class="adv-box">
+              <summary>续传缓冲清理时间</summary>
+              <div class="set-row">
+                <label for="resumable_delivered_ttl_seconds" class="set-lbl">已签收回复保留（秒）</label>
+                <input id="resumable_delivered_ttl_seconds" data-generation-timing type="number" min="0" max="86400" step="1" required class="inp inp-sm">
+              </div>
+              <div class="set-row">
+                <label for="resumable_early_error_ttl_seconds" class="set-lbl">出字前失败记录保留（秒）</label>
+                <input id="resumable_early_error_ttl_seconds" data-generation-timing type="number" min="0" max="86400" step="1" required class="inp inp-sm">
+              </div>
+              <p class="text-muted text-xs">受上方缓冲保留总时长限制。到期后由后台清理。</p>
+            </details>
             <div class="set-row">
               <span class="set-lbl text-muted" style="font-size:12.5px">└ 续传缓冲最大条数</span>
               <input id="resumable_max_streams" type="number" step="10" class="inp inp-sm">
@@ -1085,11 +1168,11 @@ var CAPS = {}, chart = null, curAR = "", lastStats = {s:0, e:0, r:0};
 var GLOBAL_SETTINGS = {}, OVERRIDES = {};
 var PER_MODEL_KEYS = [
   'native_thinking_mode','thinking_g3_level','image_size','image_aspect_ratio',
-  'default_temperature','default_top_p','default_max_tokens',
+  'default_temperature','default_top_p','default_max_tokens','express_unary_long_decode',
   'inject_system_instruction','inject_prefill','prefill_instruction',
   'image_system_instruction','inject_prefill_for_image','sampling_policy',
   'prefill_cot_guard','prefill_mode','prefill_suppress_thinking',
-  'synthetic_sandbox_enabled'
+  'synthetic_sandbox_enabled','tag_stop_name','tag_stop_count','tag_stop_exempt'
 ];
 var COMMON_ARS = ["1:1","3:2","2:3","3:4","4:3","4:5","5:4","9:16","16:9","21:9","1:4","4:1","1:8","8:1","9:21"];
 
@@ -1476,6 +1559,7 @@ async function loadParams(){
       'prefill_mode','prefill_instruction','inject_system_instruction','inject_prefill',
       'sampling_policy','express_location','resumable_ttl_seconds','resumable_max_streams'
     ].forEach(function(k){setV(k,s[k]);});
+    document.querySelectorAll('[data-generation-timing]').forEach(function(input){setV(input.id,s[input.id]);});
     [
       'img_compress_enabled','fake_streaming','roundrobin','safety_score',
       'debug_outbound','prefill_suppress_thinking',
@@ -1547,6 +1631,7 @@ function collectSectionOnePatch(){
     default_temperature:numOrNull('default_temperature'),
     default_top_p:numOrNull('default_top_p'),
     default_max_tokens:numOrNull('default_max_tokens'),
+    express_unary_long_decode:$('express_unary_long_decode').checked,
     inject_system_instruction:$('inject_system_instruction').value,
     inject_prefill:$('inject_prefill').value,
     prefill_instruction:$('prefill_instruction').value,
@@ -1557,12 +1642,23 @@ function collectSectionOnePatch(){
     prefill_mode:$('prefill_mode').value,
     prefill_suppress_thinking:$('prefill_suppress_thinking').checked,
     synthetic_sandbox_enabled:$('synthetic_sandbox_enabled').checked,
+    tag_stop_name:$('tag_stop_name').value.trim(),
+    tag_stop_count:numOr('tag_stop_count',1),
+    tag_stop_exempt:$('tag_stop_exempt').value.trim(),
   };
 }
 
 async function saveModelOverride(){
   var m=$('model-sel').value; if(!m) return;
   var patch = collectSectionOnePatch();
+  var namePattern = /^[A-Za-z_][A-Za-z0-9_.:\-]{0,63}$/;
+  if(patch.tag_stop_name && (
+      !namePattern.test(patch.tag_stop_name)
+      || (patch.tag_stop_exempt && (!namePattern.test(patch.tag_stop_exempt) || patch.tag_stop_exempt === patch.tag_stop_name))
+      || !Number.isInteger(patch.tag_stop_count) || patch.tag_stop_count < 1 || patch.tag_stop_count > 999)){
+    toast('检查截停标签名、豁免标签和完整次数（1–999）');
+    return;
+  }
   if(m==='__global__'){
     try{
       var r=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(patch)});
@@ -1615,7 +1711,7 @@ function renderCaps(){
     applyModelParamFields(m);
     fillARFor(null);
     $('caps-summary').innerHTML = chip('🌐 作用域：全局默认', true) + chip('切换具体模型可查看其能力白名单');
-    ['thinking_g3_level','image_size','image_aspect_ratio'].forEach(function(id){var el=$(id); if(el) el.disabled=false;});
+    ['thinking_g3_level','image_size','image_aspect_ratio','express_unary_long_decode'].forEach(function(id){var el=$(id); if(el) el.disabled=false;});
     $('wrap-g3level').style.opacity='1';
     $('think-note').textContent='全局默认：选「自动」时采用模型官方原生默认档位；压制思考或选 minimal 时，3.7+ 及 4.x 全系最低自动发送 low；仅支持四档思考的 4.x 机型（如 4-neon / 4-hydrogen）生效 xhigh，其余模型自动降级为 high。';
     $('image-note').textContent='全局默认：分辨率与宽高比仅在调用生图模型（-image / nano-banana）时生效。';
@@ -1624,6 +1720,7 @@ function renderCaps(){
   }
   var cap=CAPS[m]; if(!cap) return;
   applyModelParamFields(m);
+  $('express_unary_long_decode').disabled=cap.family !== 'g4' || !cap.max_nonstream_output_tokens;
   var th=cap.thinking||{};
   var sum=[chip('家族 '+cap.family, true)];
   if(th.kind==='level') sum.push(chip('思考档位 '+(th.levels||[]).join(' / ')));
@@ -1634,7 +1731,8 @@ function renderCaps(){
     sum.push(chip('生图专用'));
   } else {
     sum.push(chip('采样 '+(cap.sampling_advice==='deprecated'?'已废弃·自动剥离':cap.sampling_advice==='recommend_default'?'可调·建议默认':'可调')));
-    if(cap.max_nonstream_output_tokens) sum.push(chip('一元上限 '+Math.round(cap.max_nonstream_output_tokens/1024)+'K'));
+    if(cap.max_nonstream_output_tokens) sum.push(chip('一元单段 '+Math.round(cap.max_nonstream_output_tokens/1024)+'K'));
+    if(cap.family === 'g4' && $('express_unary_long_decode').checked) sum.push(chip('Express 一元可跨段'));
     sum.push(chip('支持函数调用'));
   }
   if(cap.supports_search) sum.push(chip('支持联网搜索'));
@@ -1687,9 +1785,18 @@ async function saveSettings(){
     safety_score:$('safety_score').checked,
     debug_outbound:$('debug_outbound').checked,
   };
+  for (const input of document.querySelectorAll('[data-generation-timing]')) {
+    if (!input.validity.valid) {
+      const section = input.closest('details');
+      if (section) section.open = true;
+      input.reportValidity();
+      return;
+    }
+    patch[input.id] = input.valueAsNumber;
+  }
   try{
     var r=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(patch)});
-    if(r.ok){
+  if(r.ok){
       GLOBAL_SETTINGS=await r.json();
       toast('✅ 全局基础设施设置已保存');
     } else toast('❌ 保存失败');
@@ -1793,6 +1900,8 @@ function renderRecStatusBadge(r){
   var rt = Number(r.retries || 0);
   if(b === 'ok') return '<span class="pill pill-mint" style="font-size:11.5px;padding:2px 8.5px">● 成功</span>';
   if(b === 'retry_ok') return '<span class="pill pill-apricot" style="font-size:11.5px;padding:2px 8.5px">● 成功 · 重试×' + rt + '</span>';
+  if(b === 'synthetic_halt') return '<span class="pill pill-apricot" style="font-size:11.5px;padding:2px 8.5px" title="' + escH(r.synthetic_halt_reason) + '">⚠️ 抗截断提前收口</span>';
+  if(b === 'tag_stop') return '<span class="pill pill-mint" style="font-size:11.5px;padding:2px 8.5px">✓ 标签截停</span>';
   if(b === 'trunc') return '<span class="pill pill-apricot" style="font-size:11.5px;padding:2px 8.5px" title="触发输出长度上限 (MAX_TOKENS) 或上游解码格式中断 (MALFORMED_FUNCTION_CALL)">' + (rt > 0 ? ('⚠️ 截断 · 重试×' + rt) : '⚠️ 截断/达上限') + '</span>';
   if(b === 'cancel') return '<span class="pill" style="font-size:11.5px;padding:2px 8.5px">⏹ 已取消</span>';
   var code = r.code || 500;
@@ -1818,26 +1927,58 @@ function renderRecTiming(r){
        + '<span class="val font-semibold" title="从首字产出到流式全部吐完的纯输出时间">吐 ' + genS + '</span>';
 }
 function renderRecTokens(r){
-  if(r.group === 'err' || r.group === 'cancel'){
-    return '<span class="text-muted-light">—</span>';
+  var incomplete = r.text_segment_usage?.some(function(s){ return s.usage_status !== 'reported'; });
+  if(!r.has_usage && (r.group === 'err' || r.group === 'cancel')){
+    return '<span class="text-muted-light">' + (incomplete ? '用量未回传' : '—') + '</span>';
   }
   if(r.is_cookie && !r.has_usage){
     var chInfo = r.out_chars > 0 ? (' <span class="text-[11px] text-muted">(' + fmt(r.out_chars) + ' 字)</span>') : '';
     return '<span class="code-tag" title="Cookie 私有 GraphQL 接口不返回 usageMetadata">Cookie 无回传</span>' + chInfo;
   }
   if(!r.has_usage){
-    return '<span class="text-muted-light">—</span>';
+    return '<span class="text-muted-light">' + (incomplete ? '用量未回传' : '—') + '</span>';
   }
   var p = Number(r.p_tk || 0), th = Number(r.th_tk || 0), out = Number(r.out_tk || 0);
   var spdHtml = '';
   if(r.tps != null && r.tps > 0){
     spdHtml = '<div class="text-[11px] val font-semibold mt-0.5" style="color:var(--mint-text)">⚡ ' + (r.tps_approx ? '≈' : '') + Number(r.tps).toFixed(1) + ' tok/s</div>';
   }
+  var partialHtml = incomplete ? '<div class="text-[11px] text-muted">部分用量，详见分段</div>' : '';
   return '<div class="flex items-center gap-1">'
        + '<span class="tk-chip" title="输入 Prompt: ' + fmt(p) + ' Tokens"><span class="text-muted-light">入</span><b class="val" style="color:var(--accent)">' + fmtTkShort(p) + '</b></span>'
        + '<span class="tk-chip" title="原生思考 Thoughts: ' + fmt(th) + ' Tokens"><span class="text-muted-light">思</span><b class="val" style="color:var(--apricot-text)">' + fmtTkShort(th) + '</b></span>'
        + '<span class="tk-chip" title="正文输出 Candidates: ' + fmt(out) + ' Tokens"><span class="text-muted-light">正</span><b class="val" style="color:var(--mint-text)">' + fmtTkShort(out) + '</b></span>'
-       + '</div>' + spdHtml;
+       + '</div>' + partialHtml + spdHtml;
+}
+function renderRecOutputDiagnostics(r){
+  if(!Object.hasOwn(r, 'upstream_started')) return '';
+  var segments = r.text_segment_usage || [];
+  var incomplete = segments.some(function(s){ return s.usage_status !== 'reported'; });
+  var requested = r.requested_max_tokens == null
+    ? '未指定'
+    : fmt(r.requested_max_tokens) + ' tokens（' + escH(r.max_tokens_source) + '）';
+  var sent = !r.upstream_started ? '未发出'
+    : (r.sent_max_tokens == null ? '由上游决定' : fmt(r.sent_max_tokens) + ' tokens');
+  var result = '<div><b>输出预算</b>　请求 ' + requested + ' · 发往上游 ' + sent + '</div>'
+     + '<div><b>结束原因</b>　上游 ' + escH(r.raw_finish_reason || '无') + ' · 代理 ' + escH(r.finish_reason || '无') + '</div>';
+  if(r.upstream_started && !r.is_cookie && (!r.is_unary || r.unary_long_decode)) {
+    var generated = r.has_usage ? ' · ' + (incomplete ? '已回传' : '') + '思考与正文合计 ' + fmt(Number(r.th_tk || 0) + Number(r.out_tk || 0)) + ' tokens' : '';
+    var decodeMode = r.unary_long_decode ? '已允许 SDK 续接一元响应'
+      : (r.saw_continuation_token ? '收到上游续传令牌' : '未观测到续传令牌');
+    result += '<div><b>Long Decode</b>　' + decodeMode + generated + '</div>';
+  }
+  if(incomplete || r.text_continuation_segments > 0) {
+    segments.forEach(function(s){
+      var counts = s.usage_status === 'missing' ? '上游未回传数字用量'
+        : '输入 ' + fmt(s.prompt_tokens) + ' · 思考 ' + fmt(s.thoughts_tokens) + ' · 正文 ' + fmt(s.output_tokens)
+          + ' · 总计 ' + fmt(s.total_tokens) + (s.usage_status === 'partial' ? '（部分回传）' : ' tokens');
+      result += '<div><b>第 ' + fmt(s.segment) + ' 段</b>　预算 ' + fmt(s.max_output_tokens)
+        + ' · ' + escH(s.finish_reason || '无结束状态') + ' · ' + counts + '</div>';
+    });
+  }
+  if(r.synthetic_halt_reason) result += '<div><b>抗截断提前收口</b>　' + escH(r.synthetic_halt_reason) + '</div>';
+  if(r.tag_stop_reason) result += '<div><b>标签截停</b>　' + escH(r.tag_stop_reason) + '</div>';
+  return result;
 }
 function renderCallRecords(){
   var tbody = $('rec-tbody');
@@ -1884,7 +2025,7 @@ function renderCallRecords(){
       + '<td>' + renderRecTokens(r) + '</td>'
       + '</tr>';
     if(isOpen && r.detail){
-      html += '<tr class="rec-detail"><td colspan="8"><div class="rec-detail-box">' + r.detail + '</div></td></tr>';
+      html += '<tr class="rec-detail"><td colspan="8"><div class="rec-detail-box">' + renderRecOutputDiagnostics(r) + r.detail + '</div></td></tr>';
     }
   });
   tbody.innerHTML = html;
@@ -2040,6 +2181,11 @@ async def update_settings_api(request: Request, _auth: bool = Depends(require_au
         patch = {}
     if not isinstance(patch, dict):
         return JSONResponse(status_code=400, content={"error": "请求体必须是 JSON 对象。"})
+    for key in config.GENERATION_TIMING_RANGES.keys() & patch.keys():
+        if not config.valid_generation_timing(key, patch[key]):
+            lower, upper, fractional = config.GENERATION_TIMING_RANGES[key]
+            kind = "数字" if fractional else "整数"
+            return JSONResponse(status_code=400, content={"error": f"{key} 必须是 {lower} 到 {upper} 之间的{kind}。"})
     updated = app_state.update_settings(patch)
     return JSONResponse(content=updated)
 

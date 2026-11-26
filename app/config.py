@@ -63,6 +63,7 @@ DEFAULT_SETTINGS = {
     "default_temperature": None,
     "default_top_p": None,
     "default_max_tokens": None,
+    "express_unary_long_decode": False,
     "sampling_policy": "auto",
     # 预填充与注入（支持按模型单独保存）
     "inject_system_instruction": "",
@@ -72,6 +73,9 @@ DEFAULT_SETTINGS = {
     "prefill_suppress_thinking": True,
     "prefill_cot_guard": True,
     "synthetic_sandbox_enabled": False,
+    "tag_stop_name": "",
+    "tag_stop_count": 1,
+    "tag_stop_exempt": "",
     # 输入图片压缩（全局）
     "img_compress_enabled": True,
     "img_compress_max_dim": 1536,
@@ -80,20 +84,57 @@ DEFAULT_SETTINGS = {
     # 重试（全局）
     "retry_max": 10,
     "retry_backoff_seconds": 5,
+    "express_resume_retry_max": 3,
+    "express_resume_retry_seconds": 10,
+    "express_text_segment_tokens": 32768,
     "cross_channel_fallback": True,
     # 开关与基础设施（全局）
     "fake_streaming": FAKE_STREAMING_ENABLED,
     "fake_streaming_interval": FAKE_STREAMING_INTERVAL_SECONDS,
+    "express_stream_timeout_minutes": 10,
+    "express_fake_stream_timeout_minutes": 10,
+    "express_unary_timeout_minutes": 10,
+    "express_unary_long_decode_timeout_minutes": 20,
+    "cookie_read_timeout_minutes": 10,
+    "unary_buffer_wait_minutes": 10,
+    "express_unary_wait_minutes": 60,
     "roundrobin": ROUNDROBIN,
     "safety_score": SAFETY_SCORE,
     "debug_outbound": False,
     "express_location": "global",
     "resumable_enabled": True,
     "resumable_ttl_seconds": 1800,
+    "resumable_active_timeout_minutes": 0,
+    "resumable_disconnect_grace_seconds": 1.5,
+    "resumable_delivered_ttl_seconds": 60,
+    "resumable_early_error_ttl_seconds": 5,
     "resumable_max_streams": 200,
     # 按模型单独保存的参数覆盖：{ "模型ID": { 键: 值, ... } }
     "model_overrides": {},
 }
+
+GENERATION_TIMING_RANGES = {
+    "express_resume_retry_max": (0, 20, False),
+    "express_resume_retry_seconds": (0, 300, False),
+    "express_text_segment_tokens": (1024, 65536, False),
+    "express_stream_timeout_minutes": (1, 240, False),
+    "express_fake_stream_timeout_minutes": (1, 240, False),
+    "express_unary_timeout_minutes": (1, 240, False),
+    "express_unary_long_decode_timeout_minutes": (1, 240, False),
+    "cookie_read_timeout_minutes": (1, 240, False),
+    "unary_buffer_wait_minutes": (1, 240, False),
+    "express_unary_wait_minutes": (1, 240, False),
+    "resumable_active_timeout_minutes": (0, 1440, False),
+    "resumable_disconnect_grace_seconds": (0, 300, True),
+    "resumable_delivered_ttl_seconds": (0, 86400, False),
+    "resumable_early_error_ttl_seconds": (0, 86400, False),
+}
+
+
+def valid_generation_timing(key: str, value: object) -> bool:
+    lower, upper, fractional = GENERATION_TIMING_RANGES[key]
+    return (type(value) is int or (fractional and type(value) is float)) and lower <= value <= upper
+
 
 # 允许按模型单独保存（覆盖全局默认）的参数键（严格对应控制台「① 按模型参数」区的所有控件）。
 PER_MODEL_KEYS = [
@@ -104,6 +145,7 @@ PER_MODEL_KEYS = [
     "default_temperature",
     "default_top_p",
     "default_max_tokens",
+    "express_unary_long_decode",
     "inject_system_instruction",
     "inject_prefill",
     "prefill_instruction",
@@ -114,4 +156,7 @@ PER_MODEL_KEYS = [
     "prefill_mode",
     "prefill_suppress_thinking",
     "synthetic_sandbox_enabled",
+    "tag_stop_name",
+    "tag_stop_count",
+    "tag_stop_exempt",
 ]

@@ -9,6 +9,8 @@ app_port: 7860
 
 # Vertex2OpenAI Express Adapter
 
+> 酒馆维护分支的 Express 续写、设置、测试和上游基线见 [维护说明](TAVERN.md)。
+
 Vertex2OpenAI 是一个 **OpenAI API 兼容代理**。它对外提供 OpenAI 风格的 `/v1/chat/completions` 与 `/v1/models` 接口，对内支持两条上游通道调用 **Google Agent Platform（原 Vertex AI）的 Gemini 模型**：
 
 - **Express API Key（标准模式）**：用官方 `google-genai` SDK + 多账号 `Express API Key` 轮询调用（每个 Key 自动探测并绑定各自归属的 GCP Project ID）。

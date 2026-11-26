@@ -166,6 +166,14 @@ def ordinary_part_metadata(kind: str, text: str, signature: Optional[bytes]) -> 
     return item
 
 
+def server_tool_part_metadata(part: types.Part) -> Optional[dict]:
+    if any(getattr(part, key, None) is not None for key in (
+        "tool_call", "tool_response", "executable_code", "code_execution_result",
+    )):
+        return {"kind": "server_tool", "part": part.model_dump(mode="json", exclude_none=True)}
+    return None
+
+
 def ordinary_parts_from_extra(value: Any) -> Optional[List[types.Part]]:
     """Restore exact flattened ordinary Part boundaries from bridge metadata."""
     raw = _extra_google(value).get("ordinary_parts")
@@ -176,6 +184,15 @@ def ordinary_parts_from_extra(value: Any) -> Optional[List[types.Part]]:
         if not isinstance(item, dict):
             return None
         kind = item.get("kind")
+        if kind == "server_tool":
+            try:
+                part = types.Part.model_validate(item.get("part"))
+            except ValueError:
+                return None
+            if server_tool_part_metadata(part) is None or part.function_call or part.function_response:
+                return None
+            parts.append(part)
+            continue
         text = item.get("text")
         if kind not in {"text", "thought", "signature_only"} or not isinstance(text, str):
             return None
@@ -2346,6 +2363,8 @@ def process_gemini_response_to_openai_dict(
     request_model_str: str,
     synthetic_tool_name: str = "",
     prefill_text: str = "",
+    *,
+    synthetic_halt_reasons: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     choices = []
     response_timestamp = int(time.time())
@@ -2407,6 +2426,8 @@ def process_gemini_response_to_openai_dict(
                         )
                         if extracted:
                             synthetic_texts.append(extracted)
+            if synthetic_halt_reasons is not None:
+                synthetic_halt_reasons.extend(synthetic_halted_reasons)
             if synthetic_hit:
                 # 单一事实来源（防拼接）：使用合成工具提取出的 content 覆盖普通文本，保留 reasoning_str
                 normal_content_str = "".join(synthetic_texts)
@@ -2469,6 +2490,12 @@ def process_gemini_response_to_openai_dict(
                     order_descriptors.append({"type": "tool_call", "index": tool_index})
                     tool_index += 1
                     openai_finish_reason = "tool_calls"
+                    continue
+
+                server_tool = server_tool_part_metadata(part)
+                if server_tool is not None:
+                    order_descriptors.append({"type": "ordinary", "index": len(ordinary_metadata)})
+                    ordinary_metadata.append(server_tool)
                     continue
 
                 is_thought = getattr(part, "thought", None) is True
@@ -2579,10 +2606,13 @@ def convert_to_openai_format(
     model: str,
     synthetic_tool_name: str = "",
     prefill_text: str = "",
+    *,
+    synthetic_halt_reasons: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     return process_gemini_response_to_openai_dict(
         gemini_response,
         model,
         synthetic_tool_name=synthetic_tool_name,
         prefill_text=prefill_text,
+        synthetic_halt_reasons=synthetic_halt_reasons,
     )

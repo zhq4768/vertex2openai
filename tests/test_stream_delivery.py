@@ -1,0 +1,1114 @@
+"""Offline regression tests: no Google calls or real credentials required."""
+import asyncio
+import json
+import os
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "app"))
+os.environ.setdefault("STATE_DIR", str(ROOT / "test-state"))
+
+import api_helpers
+from fastapi import Request
+from models import OpenAIRequest
+from resumable import (DONE_FRAME, ResumableBuffer, pump_stream, sse_from_buffer)
+from routes.chat_api import _resume_start_seq
+
+
+def event(delta=None, **extra):
+    payload = {"choices": [{"index": 0, "delta": delta or {}, "finish_reason": None}]}
+    payload.update(extra)
+    return "data: " + json.dumps(payload) + "\n\n"
+
+
+async def frames(*items):
+    for item in items:
+        yield item
+
+
+def request(headers=(), query=b""):
+    return Request({"type": "http", "headers": headers, "query_string": query})
+
+
+class BufferTests(unittest.IsolatedAsyncioTestCase):
+    async def test_sweep_honors_independent_active_delivered_and_error_retention(self):
+        import time
+        from resumable import ResumableStore
+
+        store = ResumableStore()
+        now = time.time()
+        orphan = await store.create("orphan")
+        connected = await store.create("connected")
+        delivered = await store.create("delivered")
+        early_error = await store.create("early-error")
+        orphan.created_at = connected.created_at = now - 120
+        connected.readers = 1
+        await delivered.finish()
+        delivered.mark_delivered()
+        await early_error.finish("error", "offline")
+        delivered.delivered_at = early_error.finished_at = now - 10
+        timings = {"resumable_active_timeout_minutes": 1, "resumable_delivered_ttl_seconds": 5,
+                   "resumable_early_error_ttl_seconds": 20}
+        with patch.object(api_helpers.app_state, "get_generation_timing", side_effect=timings.__getitem__):
+            self.assertEqual(await store.sweep(), 2)
+        self.assertIsNone(await store.get("orphan"))
+        self.assertIsNone(await store.get("delivered"))
+        self.assertIs(await store.get("connected"), connected)
+        self.assertIs(await store.get("early-error"), early_error)
+
+    async def test_idle_stream_sends_initial_and_periodic_heartbeats(self):
+        buf = ResumableBuffer("idle")
+        reader = sse_from_buffer(buf, heartbeat_interval=0.01)
+        try:
+            self.assertTrue((await asyncio.wait_for(anext(reader), 0.2)).startswith(":"))
+            self.assertTrue((await asyncio.wait_for(anext(reader), 0.2)).startswith(":"))
+            self.assertEqual(buf.events, [])
+        finally:
+            await reader.aclose()
+        self.assertEqual(buf.readers, 0)
+
+    async def test_disconnect_keeps_background_generation_for_replay(self):
+        gate = asyncio.Event()
+        async def upstream():
+            await gate.wait()
+            yield event({"content": "saved"})
+            yield DONE_FRAME
+        buf = ResumableBuffer("disconnect")
+        task = asyncio.create_task(pump_stream(buf, upstream()))
+        reader = sse_from_buffer(buf, heartbeat_interval=0.01)
+        await anext(reader)
+        waiting = asyncio.create_task(anext(reader))
+        await asyncio.sleep(0)
+        waiting.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiting
+        self.assertFalse(task.cancelled())
+        gate.set()
+        await task
+        replay = "".join([x async for x in sse_from_buffer(buf)])
+        self.assertIn("saved", replay)
+        self.assertTrue(buf.fully_delivered)
+
+    async def test_error_frame_is_not_reported_as_success(self):
+        buf = ResumableBuffer("error")
+        await pump_stream(buf, frames('data: {"error":{"message":"upstream down"}}\n\n', DONE_FRAME))
+        self.assertEqual(buf.status, "error")
+        self.assertIn("upstream down", buf.error)
+
+    async def test_eof_without_done_is_incomplete(self):
+        buf = ResumableBuffer("incomplete")
+        await pump_stream(buf, frames(event({"content": "partial"})))
+        self.assertEqual(buf.status, "error")
+        self.assertIn("incomplete_stream", "".join(buf.events))
+
+    async def test_reasoning_only_produces_explicit_error(self):
+        buf = ResumableBuffer("reasoning")
+        await pump_stream(buf, frames(event({"reasoning_content": "thought"}), DONE_FRAME))
+        self.assertEqual(buf.status, "error")
+        self.assertEqual(buf.meta()["content_chars"], 0)
+        self.assertEqual(buf.meta()["reasoning_chars"], 7)
+        self.assertIn("empty_response", "".join(buf.events))
+
+    async def test_reasoning_length_limit_has_actionable_error(self):
+        buf = ResumableBuffer("length")
+        final = event(choices=[{"delta": {}, "finish_reason": "length"}])
+        await pump_stream(buf, frames(event({"reasoning_content": "thinking"}), final, DONE_FRAME))
+        self.assertEqual(buf.status, "error")
+        self.assertIn("length", buf.error)
+
+    async def test_midstream_exception_is_saved_as_error(self):
+        async def broken():
+            yield event({"content": "partial"})
+            raise RuntimeError("broken transport")
+        buf = ResumableBuffer("exception")
+        await pump_stream(buf, broken())
+        self.assertEqual(buf.status, "error")
+        self.assertIn("broken transport", buf.error)
+        self.assertIn("[DONE]", buf.events[-1])
+
+    async def test_tool_call_is_a_valid_response_without_text(self):
+        buf = ResumableBuffer("tool")
+        await pump_stream(buf, frames(event({"tool_calls": [{"index": 0, "function": {"name": "foo"}}]}), DONE_FRAME))
+        self.assertEqual(buf.status, "done")
+
+    async def test_success_metrics_and_heartbeats_do_not_consume_sequences(self):
+        buf = ResumableBuffer("success")
+        await pump_stream(buf, frames(": upstream heartbeat\n\n", event({"content": "hello"}), DONE_FRAME))
+        self.assertEqual(buf.status, "done")
+        self.assertEqual(len(buf.events), 2)
+        self.assertTrue(buf.events[0].startswith("id: 0\n"))
+        self.assertEqual(buf.meta()["content_chars"], 5)
+        self.assertFalse(buf.fully_delivered)
+
+    async def test_heartbeat_does_not_drop_later_content(self):
+        buf = ResumableBuffer("late")
+        reader = sse_from_buffer(buf, heartbeat_interval=0.01)
+        await anext(reader)
+        await anext(reader)
+        await pump_stream(buf, frames(event({"content": "later"}), DONE_FRAME))
+        remaining = "".join([x async for x in reader])
+        self.assertIn("later", remaining)
+        self.assertIn("[DONE]", remaining)
+        self.assertTrue(buf.fully_delivered)
+
+
+class CursorTests(unittest.TestCase):
+    def test_last_event_id_is_last_received_not_next(self):
+        self.assertEqual(_resume_start_seq(request([(b"last-event-id", b"3")])), 4)
+
+    def test_query_cursor_is_already_next(self):
+        self.assertEqual(_resume_start_seq(request(query=b"resume_from=3")), 3)
+
+    def test_invalid_header_falls_back_to_query(self):
+        self.assertEqual(_resume_start_seq(request([(b"last-event-id", b"oops")], b"resume_from=2")), 2)
+
+    def test_usage_includes_thinking_tokens(self):
+        response = SimpleNamespace(usage_metadata=SimpleNamespace(prompt_token_count=27766,
+                                   candidates_token_count=44619, thoughts_token_count=5381,
+                                   total_token_count=77766))
+        self.assertEqual(api_helpers._extract_usage(response), (27766, 50000, 77766))
+
+    def test_argon_unary_budget_is_capped(self):
+        request = OpenAIRequest(model="gemini-4-argon", messages=[], max_tokens=500000)
+        config = api_helpers.create_generation_config(request)
+        self.assertEqual(config["max_output_tokens"], 32768)
+
+    def test_argon_real_stream_preserves_frontend_budget(self):
+        request = OpenAIRequest(model="gemini-4-argon", messages=[], max_completion_tokens=500000, stream=True)
+        with patch.object(api_helpers.app_state, "get_setting", return_value=False):
+            config = api_helpers.create_generation_config(request)
+        self.assertEqual(config["max_output_tokens"], 500000)
+
+    def test_express_unary_long_decode_uses_requested_budget(self):
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                request = OpenAIRequest(model="gemini-4-argon", messages=[], max_tokens=500000, stream=stream)
+                with patch.object(api_helpers.app_state, "get_effective_settings",
+                                  return_value={"express_unary_long_decode": True}), \
+                     patch.object(api_helpers.app_state, "get_setting", return_value=True):
+                    config = api_helpers.create_generation_config(request)
+                self.assertEqual(config["max_output_tokens"], 500000)
+                self.assertTrue(config["automatic_continuation"])
+                self.assertNotIn("http_options", config)
+
+    def test_unary_wait_only_extends_for_long_decode(self):
+        from routes.chat_api import _json_wait_seconds
+
+        request = OpenAIRequest(model="gemini-4-neon", messages=[], max_completion_tokens=50000)
+        settings = {"express_unary_long_decode": True}
+        with patch.object(api_helpers.app_state, "get_effective_settings", return_value=settings), \
+             patch.object(api_helpers.app_state, "get_setting",
+                          side_effect={"unary_buffer_wait_minutes": 25, "express_unary_wait_minutes": 90}.get), \
+             patch.object(api_helpers.app_state, "is_web_proxy_enabled", return_value=False):
+            self.assertEqual(_json_wait_seconds(request), 1500)
+            self.assertEqual(_json_wait_seconds(request.model_copy(update={"max_completion_tokens": 500000})), 5400)
+
+
+class TagStopTests(unittest.TestCase):
+    def test_only_complete_outermost_pairs_count_and_exempt_blocks_are_ignored(self):
+        from tag_stop import TagStop
+
+        rule = TagStop.from_settings({
+            "tag_stop_name": "A", "tag_stop_count": 2, "tag_stop_exempt": "skip",
+        })
+        self.assertIsNone(rule.cutoff("</A><sk"))
+        self.assertIsNone(rule.cutoff("ip><A>ignored</A></skip><A><A>nested</A></A>"))
+        self.assertIsNone(rule.cutoff('<A id="1">ignored</A><A>second</'))
+        self.assertEqual(rule.cutoff("A>discard"), len("A>"))
+
+    def test_invalid_settings_leave_the_rule_inactive(self):
+        from tag_stop import TagStop
+
+        for settings in ({}, {"tag_stop_name": "<A>"}, {"tag_stop_name": "A", "tag_stop_count": True},
+                         {"tag_stop_name": "A", "tag_stop_exempt": "A"}):
+            with self.subTest(settings=settings):
+                self.assertIsNone(TagStop.from_settings(settings))
+
+
+class SDKTests(unittest.IsolatedAsyncioTestCase):
+    async def test_tavern_long_decode_resends_request_with_top_level_token(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        import httpx
+        from google import genai
+        from google.genai import errors, types
+        import time
+        from express_resume import StreamTrace, log_stream_request, log_stream_response, stream_express_content
+
+        checkpoint = "-_8="
+        outbound = []
+        first_hop = [
+            {"content": {"parts": [{"text": "fixture thought", "thought": True}]}},
+            {"content": {"parts": [{"functionCall": {
+                "name": "response_body",
+                "partialArgs": [{"jsonPath": "$.content", "stringValue": "fixture body"}],
+            }}]}},
+            {"continuationToken": checkpoint, "finishReason": "CONTINUATION"},
+        ]
+
+        def capture(request):
+            outbound.append((request.url, json.loads(request.content)))
+            if len(outbound) == 1:
+                frames = "".join(f'data: {json.dumps({"candidates": [item]})}\n\n' for item in first_hop)
+                return httpx.Response(200, text=frames)
+            return httpx.Response(400, json={
+                "error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "fixture error"},
+            })
+
+        config = {
+            "max_output_tokens": 500_000,
+            "system_instruction": "fixture instruction",
+            "tools": [{"function_declarations": [{
+                "name": "response_body",
+                "parameters_json_schema": {
+                    "type": "object", "properties": {"content": {"type": "string"}}, "required": ["content"],
+                },
+            }]}],
+            "tool_config": {"function_calling_config": {"mode": "ANY", "stream_function_call_arguments": True}},
+        }
+        hooks = {"request": [log_stream_request], "response": [log_stream_response]}
+        output = StringIO()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(capture), event_hooks=hooks) as http:
+            options = types.HttpOptions(api_version="v1beta1", timeout=3_600_000, httpx_async_client=http)
+            client = genai.Client(vertexai=True, api_key="offline-test", http_options=options)
+            with redirect_stdout(output), self.assertRaises(errors.APIError) as failure:
+                async for _ in stream_express_content(
+                    client.aio.models, model="gemini-4-carbon", contents="fixture prompt", config=config,
+                ):
+                    pass
+
+        self.assertEqual(failure.exception.code, 400)
+        self.assertEqual(len(outbound), 2)
+        (first_url, request_body), (resume_url, resume_body) = outbound
+        self.assertEqual(first_url, resume_url)
+        self.assertEqual(resume_body.pop("continuationToken"), checkpoint)
+        self.assertEqual(request_body, resume_body)
+        self.assertIn("令牌位置=请求顶层 · 除令牌外与首段一致", output.getvalue())
+        self.assertIn("收到首个上游正文或工具数据", output.getvalue())
+        self.assertNotIn(checkpoint, output.getvalue())
+
+        outbound.clear()
+        trace = StreamTrace(time.monotonic())
+        async with httpx.AsyncClient(transport=httpx.MockTransport(capture), event_hooks=hooks) as http:
+            options = types.HttpOptions(api_version="v1beta1", timeout=3_600_000, httpx_async_client=http)
+            client = genai.Client(vertexai=True, api_key="offline-test", http_options=options)
+            with redirect_stdout(output):
+                frames = [frame async for frame in stream_express_content(
+                    client.aio.models, model="gemini-4-carbon", contents="fixture prompt", config=config, trace=trace,
+                )]
+        self.assertEqual(len(frames), 3)
+        self.assertEqual(trace.rejected_resume.code, 400)
+        self.assertEqual(len(outbound), 2)
+
+    async def test_503_opening_checkpoint_retries_original_request_at_most_once(self):
+        import httpx
+        from google import genai
+        from google.genai import errors, types
+        from express_resume import stream_express_content
+
+        checkpoint = "Y2hlY2twb2ludA=="
+        for repeated_error in (False, True):
+            with self.subTest(repeated_error=repeated_error):
+                outbound = []
+
+                def capture(request):
+                    outbound.append((request.url, json.loads(request.content)))
+                    if len(outbound) == 1:
+                        candidate = {"continuationToken": checkpoint, "finishReason": "CONTINUATION"}
+                    elif len(outbound) == 2 or repeated_error:
+                        return httpx.Response(503, headers={"Retry-After": "0"}, json={
+                            "error": {"code": 503, "status": "UNAVAILABLE", "message": "fixture unavailable"},
+                        })
+                    else:
+                        candidate = {"content": {"parts": [{"text": "resumed"}]}, "finishReason": "STOP"}
+                    return httpx.Response(200, text=f'data: {json.dumps({"candidates": [candidate]})}\n\n')
+
+                frames = []
+                async with httpx.AsyncClient(transport=httpx.MockTransport(capture)) as http:
+                    options = types.HttpOptions(api_version="v1beta1", httpx_async_client=http,
+                                                retry_options=types.HttpRetryOptions(attempts=1))
+                    client = genai.Client(vertexai=True, api_key="offline-test", http_options=options)
+                    try:
+                        async for frame in stream_express_content(
+                            client.aio.models, model="gemini-4-argon", contents="original prompt",
+                            config={"max_output_tokens": 200000, "system_instruction": "fixture preset"},
+                            retry_interval=0,
+                        ):
+                            frames.append(frame)
+                    except errors.ServerError as error:
+                        self.assertTrue(repeated_error)
+                        self.assertEqual(error.code, 503)
+                    else:
+                        self.assertFalse(repeated_error)
+                        self.assertEqual(frames[-1].candidates[0].content.parts[0].text, "resumed")
+                        self.assertEqual(frames[-1].candidates[0].finish_reason, "STOP")
+                self.assertEqual(len(outbound), 3)
+                url, original = outbound[0]
+                expected = (url, {**original, "continuationToken": checkpoint})
+                self.assertEqual(outbound[1:], [expected, expected])
+
+    def test_continuation_token_is_redacted_before_log_truncation(self):
+        checkpoint = "fixture-secret-token" * 100
+        sampler = api_helpers._RawSampler()
+        sampler.add({"candidates": [{"continuation_token": checkpoint}, {"continuationToken": checkpoint}]})
+        self.assertEqual(sampler.dump().count("<redacted>"), 2)
+
+        self.assertNotIn("fixture-secret-token", sampler.dump())
+        error = SimpleNamespace(
+            code=400, status="INVALID_ARGUMENT", message="fixture error",
+            details={"error": {"details": [{"continuationToken": checkpoint, "field": "generationConfig"}]}},
+        )
+        _, message = api_helpers.extract_upstream_error(error)
+        self.assertIn("<redacted>", message)
+        self.assertIn("generationConfig", message)
+        self.assertNotIn("fixture-secret-token", message)
+
+    def test_resume_retry_wait_uses_configured_interval_and_upstream_hint(self):
+        import httpx
+        from express_resume import _retry_delay
+
+        self.assertEqual(_retry_delay(SimpleNamespace(), 8), 8)
+        for hint, expected in (("0", 8), ("12", 12), ("301", None)):
+            error = SimpleNamespace(response=httpx.Response(429, headers={"Retry-After": hint}))
+            self.assertEqual(_retry_delay(error, 8), expected)
+
+        hint = {"details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "49s"}]}
+        error = SimpleNamespace(response=httpx.Response(429, headers={"Retry-After": "12"}), details=hint)
+        with patch("express_resume.random.uniform", return_value=0):
+            self.assertEqual([_retry_delay(SimpleNamespace(), 10, n) for n in range(6)], [10, 20, 40, 80, 120, 120])
+            self.assertEqual(_retry_delay(error, 10, 2), 49)
+
+    async def test_express_wire_sends_mixed_tools_and_replays_signed_server_parts(self):
+        import httpx
+        from google import genai
+        from google.genai import types
+        from express_resume import express_wire_args
+        from message_processing import ordinary_parts_from_extra, server_tool_part_metadata
+        from upstreams.express_sdk import ExpressSDKUpstream
+
+        request = OpenAIRequest(model="gemini-4-carbon-search", tool_choice="auto", messages=[
+            {"role": "user", "content": "search"},
+        ], tools=[
+            {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}},
+            {"type": "code_execution", "code_execution": {}},
+        ])
+        with patch.object(api_helpers.app_state, "get_effective_settings", return_value={}):
+            context, error = ExpressSDKUpstream().prepare_express_context(request, disable_sandbox=True)
+        self.assertIsNone(error)
+        config = context["gen_config_dict"]
+        part = types.Part(tool_call={"tool_type": "GOOGLE_SEARCH_WEB", "id": "search-1", "args": {"queries": ["search"]}},
+                          thought_signature=b"signed")
+        extra = {"extra_content": {"google": {"ordinary_parts": [server_tool_part_metadata(part)]}}}
+        recovered = ordinary_parts_from_extra(extra)
+        self.assertEqual(recovered, [part])
+        observed = []
+
+        def capture(request):
+            observed.append(json.loads(request.content))
+            return httpx.Response(200, json={"candidates": [{"finishReason": "STOP"}]})
+
+        contents = [types.Content(role="user", parts=[types.Part(text="search")]),
+                    types.Content(role="model", parts=recovered),
+                    types.Content(role="user", parts=[types.Part(text="continue")])]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(capture)) as http:
+            client = genai.Client(vertexai=True, api_key="offline-test", http_options=types.HttpOptions(
+                api_version="v1beta1", httpx_async_client=http,
+            ))
+            await client.aio.models.generate_content(model="gemini-4-carbon", **express_wire_args(contents, config))
+        payload, = observed
+        self.assertTrue(payload["toolConfig"]["includeServerSideToolInvocations"])
+        self.assertEqual(payload["toolConfig"]["functionCallingConfig"]["mode"], "VALIDATED")
+        self.assertSetEqual({key for tool in payload["tools"] for key in tool},
+                            {"functionDeclarations", "googleSearch", "codeExecution"})
+        self.assertEqual(payload["contents"][1]["parts"], [part.model_dump(by_alias=True, mode="json", exclude_none=True)])
+
+    async def test_express_sdk_sends_configured_deadline_to_google(self):
+        import httpx
+        from google import genai
+        import upstreams.express_sdk as express
+
+        observed = []
+
+        def capture(request):
+            observed.append((request.headers["X-Server-Timeout"], request.extensions["timeout"]["read"]))
+            if request.url.path.endswith(":generateContent"):
+                return httpx.Response(200, json={"candidates": [{"finishReason": "STOP"}]})
+            return httpx.Response(200, text='data: {"candidates":[{"finishReason":"STOP"}]}\n\n')
+
+        def make_client(api_key, http_options):
+            return genai.Client(
+                vertexai=True, api_key=api_key,
+                http_options=http_options.model_copy(update={"httpx_async_client": http}),
+            )
+
+        ctx = {"base_model_name": "gemini-4-carbon", "inj_settings": {}}
+        key = {"key": "offline-test"}
+        upstream = express.ExpressSDKUpstream()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(capture)) as http:
+            with patch.object(express, "create_express_genai_client", side_effect=make_client):
+                for minutes in (10, 20, 45):
+                    spec = upstream.build_key_call_spec(ctx, key, timeout_minutes=minutes)
+                    for client in (spec["client"], spec["fallback_client_factory"]()):
+                        stream = await client.aio.models.generate_content_stream(
+                            model=spec["model_to_call"], contents="offline",
+                        )
+                        self.assertEqual(len([chunk async for chunk in stream]), 1)
+                        await client.aio.models.generate_content(model=spec["model_to_call"], contents="offline")
+        self.assertEqual(observed, [("600", 600.0)] * 4 + [("1200", 1200.0)] * 4 + [("2700", 2700.0)] * 4)
+
+    @staticmethod
+    def sdk_chunk(text=None, finish_reason=None):
+        from google.genai import types
+
+        if text is None:
+            return types.GenerateContentResponse(
+                usage_metadata=types.GenerateContentResponseUsageMetadata(prompt_token_count=2)
+            )
+        return types.GenerateContentResponse(candidates=[types.Candidate(
+            index=0, finish_reason=finish_reason,
+            content=types.Content(role="model", parts=[types.Part(text=text)]),
+        )])
+
+    async def run_stream(self, sequences, *, output_limit=None, record_sink=None, model_settings=None,
+                         timings=None, stream=True, fake_stream=False, expect_timeout_minutes=10,
+                         request_fields=None, outbound=None, expect_client_builds=None, sdk_models=None):
+        import httpx
+        from fastapi import FastAPI
+        import routes.chat_api as chat
+        import resumable
+        from auth import get_api_key
+        from logger import CallRecorder
+
+        class FakeModels:
+            calls = 0
+
+            async def generate_content(self, **kwargs):
+                item = sequences[self.calls][0]
+                self.calls += 1
+                return item
+
+            async def generate_content_stream(self, **kwargs):
+                if outbound is not None:
+                    outbound.append(kwargs)
+                if sdk_models is not None:
+                    self.calls += 1
+                    return await sdk_models.generate_content_stream(**kwargs)
+                items = sequences[self.calls]
+                self.calls += 1
+
+                async def generate():
+                    for item in items:
+                        if isinstance(item, Exception):
+                            raise item
+                        yield item
+
+                return generate()
+
+        models = FakeModels()
+        client = SimpleNamespace(aio=SimpleNamespace(models=models))
+        app = FastAPI()
+        app.include_router(chat.router)
+        app.dependency_overrides[get_api_key] = lambda: "offline-test"
+        app.state.express_key_manager = SimpleNamespace(get_ordered_express_records=lambda: [
+            {"key": "fixture-key", "project_id": "fixture-project", "index": 0}
+        ])
+        payload = {"model": "gemini-4-argon", "stream": stream,
+                   "messages": [{"role": "user", "content": "test"}]}
+        payload.update(request_fields or {})
+        if output_limit is not None:
+            payload["max_tokens"] = output_limit
+        store = resumable.ResumableStore()
+        recorder = record_sink if record_sink is not None else CallRecorder()
+        settings = {"fake_streaming": fake_stream, "cross_channel_fallback": False, **(timings or {})}
+        spec = {"client": client, "model_to_call": payload["model"], "fallback_model": None,
+                "fallback_client_factory": None}
+        with patch.object(api_helpers, "get_retry_settings", return_value=(1, 0)), \
+             patch.object(api_helpers.app_state, "get_effective_settings", return_value=model_settings or {}), \
+             patch.object(api_helpers.app_state, "get_setting", side_effect=lambda key, default=None: settings.get(key, default)), \
+             patch.object(chat, "resumable_enabled", return_value=True), \
+             patch.object(chat, "resumable_store", store), \
+             patch.object(resumable, "resumable_store", store), \
+             patch.object(api_helpers, "call_recorder", recorder), \
+             patch.object(chat.express_upstream, "build_key_call_spec", return_value=spec) as build_spec:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://offline") as http:
+                response = await http.post("/v1/chat/completions", json=payload)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(
+            [call.kwargs["timeout_minutes"] for call in build_spec.call_args_list],
+            [expect_timeout_minutes] * (models.calls if expect_client_builds is None else expect_client_builds),
+        )
+        return models.calls, response.text
+
+    async def test_each_express_mode_reads_its_own_saved_deadline(self):
+        timings = {
+            "express_stream_timeout_minutes": 30,
+            "express_fake_stream_timeout_minutes": 31,
+            "express_unary_timeout_minutes": 32,
+            "express_unary_long_decode_timeout_minutes": 33,
+        }
+        for stream, fake_stream, long, expected in (
+            (True, False, False, 30), (True, True, False, 31), (False, False, False, 32),
+            (True, True, True, 33), (False, False, True, 33),
+        ):
+            with self.subTest(stream=stream, fake_stream=fake_stream, long=long):
+                calls, _ = await self.run_stream(
+                    [[self.sdk_chunk("done", "STOP")]], timings=timings, stream=stream, fake_stream=fake_stream,
+                    model_settings={"express_unary_long_decode": long},
+                    output_limit=500000 if long else None, expect_timeout_minutes=expected,
+                )
+                self.assertEqual(calls, 1)
+
+    async def test_metadata_only_does_not_disable_retry(self):
+        import httpx
+        calls, output = await self.run_stream([
+            [self.sdk_chunk(), httpx.RemoteProtocolError("connection lost")],
+            [self.sdk_chunk("recovered", "STOP")],
+        ])
+        self.assertEqual(calls, 2)
+        self.assertIn("recovered", output)
+
+    async def test_partial_response_failure_remains_visible(self):
+        import httpx
+        calls, output = await self.run_stream([
+            [self.sdk_chunk("partial"), httpx.RemoteProtocolError("connection lost")],
+        ])
+        self.assertEqual(calls, 1)
+        self.assertIn('"error"', output)
+        self.assertIn("partial", output)
+
+    async def test_silent_sdk_eof_is_not_a_successful_stop(self):
+        calls, output = await self.run_stream([[self.sdk_chunk("partial")]])
+        self.assertEqual(calls, 1)
+        self.assertIn('"error"', output)
+        self.assertNotIn('"finish_reason": "stop"', output)
+        self.assertIn("partial", output)
+
+
+    async def test_orphaned_continuation_keeps_partial_text_and_records_failure(self):
+        from logger import CallRecorder
+        from google.genai import types
+
+        recorder = CallRecorder()
+        partial = self.sdk_chunk("segment body", "CONTINUATION")
+        partial.usage_metadata = types.GenerateContentResponseUsageMetadata(
+            prompt_token_count=20, thoughts_token_count=10, candidates_token_count=4, total_token_count=34,
+        )
+        calls, output = await self.run_stream([[partial]], output_limit=500000, record_sink=recorder)
+        self.assertEqual(calls, 1)
+        self.assertIn("segment body", output)
+        self.assertIn("Long Decode", output)
+        self.assertNotIn('"finish_reason": "stop"', output)
+        self.assertEqual(output.count("data: [DONE]"), 1)
+        record = recorder.get_payload()["records"][0]
+        self.assertEqual(record["group"], "err")
+        self.assertEqual(record["raw_finish_reason"], "CONTINUATION")
+        self.assertEqual(record["requested_max_tokens"], 500000)
+        self.assertEqual(record["sent_max_tokens"], 500000)
+        self.assertEqual((record["p_tk"], record["th_tk"], record["out_tk"]), (20, 10, 4))
+
+    async def test_call_record_shows_normal_stop_and_output_budget(self):
+        from logger import CallRecorder
+
+        recorder = CallRecorder()
+        calls, output = await self.run_stream(
+            [[self.sdk_chunk("full reply", "STOP")]], output_limit=500000, record_sink=recorder,
+        )
+        self.assertEqual(calls, 1)
+        self.assertIn("full reply", output)
+        record = recorder.get_payload()["records"][0]
+        self.assertEqual(record["group"], "ok")
+        self.assertEqual(record["raw_finish_reason"], "STOP")
+        self.assertEqual(record["sent_max_tokens"], 500000)
+
+    @staticmethod
+    def tavern_fields():
+        tool = {"type": "function", "function": {
+            "name": "response_body",
+            "description": "以下是创作的详细内容说明：fixture",
+            "parameters": {"type": "object", "required": ["content"], "properties": {
+                "content": {"type": "string", "description": "保证回复内容是正常的，带需要标签格式的可读文本哦"},
+            }},
+        }}
+        return {"tools": [tool], "tool_choice": "required"}
+
+    @staticmethod
+    def tavern_fragment(value, checkpoint=None, tool_name="response_body"):
+        from google.genai import types
+        return types.GenerateContentResponse(candidates=[types.Candidate(
+            index=0, continuation_token=checkpoint,
+            content=types.Content(role="model", parts=[types.Part(
+                function_call=types.FunctionCall(
+                    name=tool_name, will_continue=True,
+                    partial_args=[types.PartialArg(json_path="$.content", string_value=value, will_continue=True)],
+                ),
+            )]),
+        )])
+
+    async def test_malformed_tavern_tool_preserves_received_body_and_tail(self):
+        from google.genai import types
+        from logger import CallRecorder
+
+        first = ("The traveler opened the observatory door and stepped into the cold hall. "
+                 "A thin line of lamplight crossed the tiled floor beside a forgotten coat. ")
+        last = "A clock was still ticking behind the curtain."
+        malformed = types.GenerateContentResponse(candidates=[
+            types.Candidate(index=0, finish_reason="MALFORMED_FUNCTION_CALL"),
+        ])
+        recorder = CallRecorder()
+        calls, output = await self.run_stream(
+            [[self.tavern_fragment(first, b"checkpoint"), self.tavern_fragment(last), malformed]],
+            output_limit=65536, record_sink=recorder, request_fields=self.tavern_fields(),
+        )
+        events = [json.loads(line[6:]) for line in output.splitlines()
+                  if line.startswith("data: ") and line != "data: [DONE]"]
+        choices = [choice for event in events for choice in event.get("choices", [])]
+        self.assertEqual(calls, 1)
+        self.assertEqual("".join(choice["delta"].get("content") or "" for choice in choices), first + last)
+        self.assertEqual([choice["finish_reason"] for choice in choices if choice["finish_reason"]], ["length"])
+        self.assertTrue(any(choice["delta"].get("content") for choice in choices if not choice["finish_reason"]))
+        self.assertTrue(output.rstrip().endswith("data: [DONE]"))
+        record = recorder.get_payload()["records"][0]
+        self.assertEqual(record["raw_finish_reason"], "MALFORMED_FUNCTION_CALL")
+
+    async def test_tavern_text_fallback_reuses_full_context_and_appends_only_new_body(self):
+        from google.genai import types
+        from logger import CallRecorder
+
+        first = ("The first page was found beneath the heavy stone. "
+                 "Somebody had carefully marked the route to the observatory. "
+                 "Outside, the road disappeared behind a row of crooked trees.")
+        overlap = "Outside, the road disappeared behind a row of crooked trees."
+        second = " The traveler followed the road until the station lights came into view."
+        third = " A blue lantern still burned from the window."
+        first = " ".join(f"第{i}号站台的蓝灯还亮着。" for i in range(210)) + " " + first
+        recorder, outbound = CallRecorder(), []
+        fields = self.tavern_fields()
+        fields["messages"] = [
+            {"role": "system", "content": "Preset and character settings."},
+            {"role": "user", "content": "The first conversation turn."},
+            {"role": "assistant", "content": "The original story response."},
+            {"role": "user", "content": "Write the next part in the same format."},
+        ]
+        def finish(reason, usage):
+            return types.GenerateContentResponse(
+                candidates=[types.Candidate(index=0, finish_reason=reason)],
+                usage_metadata=types.GenerateContentResponseUsageMetadata(
+                    prompt_token_count=usage, candidates_token_count=10, thoughts_token_count=2,
+                ),
+            )
+        thought = types.GenerateContentResponse(candidates=[types.Candidate(
+            index=0, content=types.Content(role="model", parts=[types.Part(text="internal fixture", thought=True)]),
+        )])
+        calls, output = await self.run_stream(
+            [
+                [thought, self.tavern_fragment(first, b"checkpoint"), finish("MALFORMED_FUNCTION_CALL", 100)],
+                [self.tavern_fragment(overlap[:22]), self.tavern_fragment(overlap[22:] + second), finish("MAX_TOKENS", 120)],
+                [self.tavern_fragment(first[:40]), self.tavern_fragment(first[40:] + second),
+                 self.tavern_fragment(third), finish("STOP", 140)],
+            ],
+            output_limit=100000, record_sink=recorder, request_fields=fields, outbound=outbound, expect_client_builds=1,
+        )
+        events = [json.loads(line[6:]) for line in output.splitlines() if line.startswith("data: {")]
+        choices = [choice for event in events for choice in event.get("choices", [])]
+        self.assertEqual(calls, 3)
+        self.assertEqual({entry["model"] for entry in outbound}, {"gemini-4-argon"})
+        self.assertEqual("".join(choice["delta"].get("content") or "" for choice in choices), first + second + third)
+        self.assertEqual([choice["finish_reason"] for choice in choices if choice["finish_reason"]], ["stop"])
+        final = next(choice for choice in choices if choice["finish_reason"])
+        self.assertEqual(final["delta"]["extra_content"]["google"]["ordinary_parts"], [
+            {"kind": "text", "text": first + second + third},
+        ])
+        self.assertEqual(len({event["id"] for event in events}), 1)
+        self.assertEqual(output.count("data: [DONE]"), 1)
+        self.assertEqual([entry["config"]["max_output_tokens"] for entry in outbound], [100000, 32768, 1696])
+        for call, prefix in zip(outbound[1:], (first, first + second)):
+            self.assertEqual(call["contents"][:-1], outbound[0]["contents"])
+            self.assertEqual(
+                call["contents"][-1].parts[0].text,
+                "下面一段是本轮已发送给读者的正文。沿用原始任务、角色、叙述方式及预设格式，"
+                "从最后一个字之后接着写。只输出后续正文，不重述前文，不添加续写说明。"
+                "沿用原有 response_body 工具及其 content 参数。",
+            )
+            self.assertEqual(call["contents"][-1].parts[-1].text, prefix)
+            for key in ("tools", "tool_config", "thinking_config"):
+                self.assertEqual(call["config"].get(key), outbound[0]["config"].get(key))
+            self.assertNotIn("continuation_token", call["config"])
+        record = recorder.get_payload()["records"][0]
+        self.assertEqual(record["text_continuation_segments"], 2)
+        self.assertTrue(record["saw_continuation_token"])
+        self.assertEqual((record["p_tk"], record["th_tk"], record["out_tk"]), (360, 6, 30))
+        self.assertEqual([(s["segment"], s["output_tokens"], s["usage_status"]) for s in record["text_segment_usage"]],
+                         [(1, 10, "reported"), (2, 10, "reported"), (3, 10, "reported")])
+
+    async def test_text_followup_uses_configured_budget_and_marks_missing_first_stage_usage(self):
+        from google.genai import types
+        from logger import CallRecorder
+
+        recorder, outbound = CallRecorder(), []
+        first_end = types.GenerateContentResponse(
+            candidates=[types.Candidate(index=0, finish_reason="MALFORMED_FUNCTION_CALL")],
+            usage_metadata=types.GenerateContentResponseUsageMetadata(traffic_type="ON_DEMAND"),
+        )
+        final = types.GenerateContentResponse(
+            candidates=[types.Candidate(index=0, finish_reason="STOP")],
+            usage_metadata=types.GenerateContentResponseUsageMetadata(
+                prompt_token_count=92844, candidates_token_count=16802, thoughts_token_count=1, total_token_count=109647,
+            ),
+        )
+        calls, output = await self.run_stream(
+            [[self.tavern_fragment("The first segment was delivered in full to the reader."), first_end],
+             [self.tavern_fragment(" The second segment ends here."), final]],
+            output_limit=500000, timings={"express_text_segment_tokens": 49152},
+            record_sink=recorder, request_fields=self.tavern_fields(), outbound=outbound, expect_client_builds=1,
+        )
+        self.assertEqual(calls, 2)
+        self.assertEqual([request["config"]["max_output_tokens"] for request in outbound], [500000, 49152])
+        self.assertIn("data: [DONE]", output)
+        record = recorder.get_payload()["records"][0]
+        self.assertEqual([(s["max_output_tokens"], s["finish_reason"], s["usage_status"]) for s in record["text_segment_usage"]],
+                         [(500000, "MALFORMED_FUNCTION_CALL", "missing"), (49152, "STOP", "reported")])
+        self.assertEqual(record["out_tk"], 16802)
+        self.assertIsNone(record["tps"])
+
+    async def test_tavern_text_fallback_stops_on_safety_finish(self):
+        from google.genai import types
+        from logger import CallRecorder
+        body = ("A traveler watched the streets empty out as the sun dropped. "
+                "The setting sun reflected on the canal. "
+                "A small ferry passed under the town bridge for a final time.")
+        safety = types.GenerateContentResponse(candidates=[types.Candidate(index=0, finish_reason="SAFETY")])
+        recorder = CallRecorder()
+        calls, _ = await self.run_stream(
+            [[self.tavern_fragment(body, b"checkpoint"), safety]], output_limit=100000,
+            record_sink=recorder, request_fields=self.tavern_fields(),
+        )
+        self.assertEqual(calls, 1)
+        record = recorder.get_payload()["records"][0]
+        self.assertEqual(record["text_continuation_segments"], 0)
+        self.assertEqual(record["raw_finish_reason"], "SAFETY")
+
+    async def test_native_continuation_uses_latest_checkpoint_with_open_arguments(self):
+        checkpoint_a = b"first-checkpoint"
+        checkpoint_b = b"second-checkpoint"
+        first = "旅人从老车站出发。"
+        second = "山间铁路逐渐隐入雾中。"
+        third = "黎明时才望见对面的村庄。"
+        from google.genai import errors, types
+        import httpx
+
+        def checkpoint(value):
+            return types.GenerateContentResponse(candidates=[
+                types.Candidate(index=0, continuation_token=value, finish_reason="CONTINUATION"),
+            ])
+
+        def unnamed(text):
+            response = self.tavern_fragment(text)
+            response.candidates[0].content.parts[0].function_call.name = None
+            return response
+
+        outbound = []
+        unavailable = errors.ServerError(503, {"error": {"status": "UNAVAILABLE", "message": "fixture"}},
+                                         httpx.Response(503, headers={"Retry-After": "0"}))
+        calls, output = await self.run_stream(
+            [
+                [self.tavern_fragment(first), checkpoint(checkpoint_a), httpx.ReadTimeout("segment timeout")],
+                [unnamed(second), checkpoint(checkpoint_b), unavailable],
+                [unnamed(third), self.sdk_chunk("", "STOP")],
+            ],
+            output_limit=200000, request_fields=self.tavern_fields(), outbound=outbound, expect_client_builds=1,
+        )
+        self.assertEqual(calls, 3)
+        self.assertEqual([item["config"].get("continuation_token") for item in outbound],
+                         [None, checkpoint_a, checkpoint_b])
+        for item in outbound[1:]:
+            self.assertEqual(item["contents"], outbound[0]["contents"])
+            self.assertEqual({key: value for key, value in item["config"].items() if key != "continuation_token"},
+                             outbound[0]["config"])
+        choices = [choice for line in output.splitlines() if line.startswith("data: {")
+                   for choice in json.loads(line[6:]).get("choices", [])]
+        self.assertEqual("".join(choice["delta"].get("content") or "" for choice in choices), first + second + third)
+        self.assertEqual([choice["finish_reason"] for choice in choices if choice["finish_reason"]], ["stop"])
+        self.assertEqual(output.count("data: [DONE]"), 1)
+
+    async def test_stale_checkpoint_does_not_replay_already_delivered_arguments(self):
+        import httpx
+        from google.genai import errors
+        first = "车站的灯一盏一盏亮起。"
+        after_checkpoint = "月光一直落在空荡的长椅上。"
+        unavailable = errors.ServerError(503, {"error": {"status": "UNAVAILABLE", "message": "fixture"}})
+        long_wait = errors.ServerError(503, {"error": {"status": "UNAVAILABLE", "message": "fixture"}},
+                                      httpx.Response(503, headers={"Retry-After": "301"}))
+        for token, error, retries in ((b"stale", httpx.ReadTimeout("late"), 3),
+                                      (b"stale", unavailable, 0), (None, long_wait, 3)):
+            with self.subTest(token=token, error=type(error).__name__, retries=retries):
+                calls, output = await self.run_stream(
+                    [[self.tavern_fragment(first, token), self.tavern_fragment(after_checkpoint), error]],
+                    output_limit=200000, request_fields=self.tavern_fields(), expect_client_builds=1,
+                    timings={"express_resume_retry_max": retries, "express_resume_retry_seconds": 0},
+                )
+                self.assertEqual(calls, 1)
+                rendered = "".join(choice["delta"].get("content") or ""
+                                   for line in output.splitlines() if line.startswith("data: {")
+                                   for choice in json.loads(line[6:]).get("choices", []))
+                self.assertEqual(rendered, first + after_checkpoint)
+                self.assertIn('"error"', output)
+
+    async def test_midstream_503_with_no_safe_checkpoint_resumes_from_delivered_body(self):
+        from google.genai import errors, types
+        from logger import CallRecorder
+
+        first = "The lamps along the platform were lit one after another as the rain stopped. "
+        after_checkpoint = "In the distance a bell rang."
+        ending = " The station master opened the gate."
+        unavailable = errors.ServerError(503, {"error": {"status": "UNAVAILABLE", "message": "fixture"}})
+        done = types.GenerateContentResponse(candidates=[types.Candidate(index=0, finish_reason="STOP")])
+        for token in (b"stale", None):
+            with self.subTest(token=token):
+                recorder, outbound = CallRecorder(), []
+                calls, output = await self.run_stream(
+                    [[self.tavern_fragment(first, token), self.tavern_fragment(after_checkpoint), unavailable],
+                     [self.tavern_fragment(first + after_checkpoint + ending), done]],
+                    output_limit=200000, request_fields=self.tavern_fields(), expect_client_builds=1,
+                    timings={"express_resume_retry_max": 3, "express_resume_retry_seconds": 0},
+                    outbound=outbound, record_sink=recorder,
+                )
+                self.assertEqual(calls, 2)
+                self.assertNotIn("continuation_token", outbound[1]["config"])
+                self.assertEqual(outbound[1]["contents"][-1].parts[-1].text, first + after_checkpoint)
+                choices = [choice for line in output.splitlines() if line.startswith("data: {")
+                           for choice in json.loads(line[6:]).get("choices", [])]
+                self.assertEqual("".join(choice["delta"].get("content") or "" for choice in choices),
+                                 first + after_checkpoint + ending)
+                self.assertEqual([choice["finish_reason"] for choice in choices if choice["finish_reason"]], ["stop"])
+                self.assertEqual(output.count("data: [DONE]"), 1)
+                self.assertEqual(recorder.get_payload()["records"][0]["text_segment_usage"][0]["finish_reason"], "HTTP 503")
+
+    async def test_first_segment_length_limit_finishes_without_a_new_request(self):
+        from google.genai import types
+
+        body = "傍晚，一列空车缓缓进站。"
+        length = types.GenerateContentResponse(candidates=[
+            types.Candidate(index=0, finish_reason="MAX_TOKENS"),
+        ])
+        calls, output = await self.run_stream(
+            [[self.tavern_fragment(body), length]], output_limit=200000, request_fields=self.tavern_fields(),
+        )
+        self.assertEqual(calls, 1)
+        self.assertIn(body, output)
+        self.assertEqual(output.count('"finish_reason": "length"'), 1)
+
+    async def test_compose_reply_fallback_keeps_its_original_tool(self):
+        from google.genai import types
+
+        first = ("A quiet ship glided into the harbor before sunrise. "
+                 "The crew unloaded boxes under the watchful eye of the harbor keeper. "
+                 "A bell marked the beginning of another shift.")
+        ending = " The keeper turned toward the next ship."
+        interrupted = types.GenerateContentResponse(candidates=[
+            types.Candidate(index=0, finish_reason="MALFORMED_FUNCTION_CALL"),
+        ])
+        finished = types.GenerateContentResponse(candidates=[types.Candidate(index=0, finish_reason="STOP")])
+        outbound = []
+        calls, output = await self.run_stream(
+            [
+                [self.tavern_fragment(first, tool_name="compose_reply"), interrupted],
+                [self.tavern_fragment(ending, tool_name="compose_reply"), finished],
+            ],
+            output_limit=100000, model_settings={"synthetic_sandbox_enabled": True},
+            outbound=outbound, expect_client_builds=1,
+        )
+        self.assertEqual(calls, 2)
+        self.assertEqual(outbound[1]["contents"][:-1], outbound[0]["contents"])
+        self.assertIn("compose_reply", outbound[1]["contents"][-1].parts[0].text)
+        self.assertEqual(outbound[1]["contents"][-1].parts[1].text, first)
+        self.assertEqual(outbound[1]["config"]["tools"], outbound[0]["config"]["tools"])
+        chunks = [json.loads(line[6:]) for line in output.splitlines() if line.startswith("data: {")]
+        choices = [choice for chunk in chunks for choice in chunk.get("choices", [])]
+        self.assertEqual("".join(choice["delta"].get("content") or "" for choice in choices), first + ending)
+        self.assertEqual([choice["finish_reason"] for choice in choices if choice["finish_reason"]], ["stop"])
+
+    async def test_tavern_retries_503_and_429_across_token_and_text_continuation(self):
+        import httpx
+        from google import genai
+        from google.genai import types
+        from express_resume import log_stream_request, log_stream_response
+
+        checkpoint = "Y2hlY2twb2ludA=="
+        first = ("The station master opened the drawer and found a bundle of letters. "
+                 "The envelopes still smelled of rain and the ink had stained their corners. "
+                 "Outside the train bell rang.")
+        ending = " They reached the last carriage before the train departed."
+        wire = []
+
+        def fragment(text):
+            return {"content": {"role": "model", "parts": [{"functionCall": {
+                "name": "response_body", "willContinue": True,
+                "partialArgs": [{"jsonPath": "$.content", "stringValue": text, "willContinue": True}],
+            }}]}}
+
+        def capture(request):
+            wire.append((request.url, json.loads(request.content)))
+            if len(wire) == 1:
+                candidates = [fragment(first), {"continuationToken": checkpoint, "finishReason": "CONTINUATION"}]
+            elif len(wire) in (2, 3, 5, 6):
+                status = 503 if len(wire) < 5 else 429
+                return httpx.Response(status, headers={"Retry-After": "0"}, json={
+                    "error": {"code": status, "status": "UNAVAILABLE" if status == 503 else "RESOURCE_EXHAUSTED",
+                              "message": "fixture transient error"},
+                })
+            elif len(wire) == 4:
+                return httpx.Response(400, json={
+                    "error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "fixture error"},
+                })
+            else:
+                candidates = [fragment(ending), {"finishReason": "STOP"}]
+            return httpx.Response(200, text="".join(
+                f'data: {json.dumps({"candidates": [candidate]})}\n\n' for candidate in candidates
+            ))
+
+        hooks = {"request": [log_stream_request], "response": [log_stream_response]}
+        async with httpx.AsyncClient(transport=httpx.MockTransport(capture), event_hooks=hooks) as http:
+            options = types.HttpOptions(api_version="v1beta1", timeout=600_000, httpx_async_client=http)
+            client = genai.Client(vertexai=True, api_key="offline-test", http_options=options)
+            calls, output = await self.run_stream(
+                [], output_limit=100000, request_fields=self.tavern_fields(), expect_client_builds=1,
+                sdk_models=client.aio.models,
+                timings={"express_resume_retry_max": 2, "express_resume_retry_seconds": 0},
+            )
+        self.assertEqual(calls, 7)
+        self.assertEqual(len(wire), 7)
+        self.assertEqual(len({url for url, _ in wire}), 1)
+        first_body, *attempts = (body for _, body in wire)
+        self.assertEqual(attempts[:3], [{**first_body, "continuationToken": checkpoint}] * 3)
+        text_body = attempts[3]
+        self.assertEqual(attempts[3:], [text_body] * 3)
+        self.assertNotIn("continuationToken", text_body)
+        self.assertEqual(text_body["contents"][:-1], first_body["contents"])
+        self.assertEqual(text_body["contents"][-1]["parts"][-1]["text"], first)
+        self.assertEqual(text_body["tools"], first_body["tools"])
+        self.assertEqual(text_body["toolConfig"], first_body["toolConfig"])
+        chunks = [json.loads(line[6:]) for line in output.splitlines() if line.startswith("data: {")]
+        choices = [choice for chunk in chunks for choice in chunk.get("choices", [])]
+        self.assertEqual("".join(choice["delta"].get("content") or "" for choice in choices), first + ending)
+        self.assertEqual([choice["finish_reason"] for choice in choices if choice["finish_reason"]], ["stop"])
+        self.assertEqual(output.count("data: [DONE]"), 1)
+
+    async def test_tag_stop_cuts_at_closing_tag_and_closes_upstream(self):
+        from logger import CallRecorder
+
+        recorder = CallRecorder()
+        calls, output = await self.run_stream(
+            [[self.sdk_chunk("before<A>body</"), self.sdk_chunk("A>discard"),
+              RuntimeError("the stream should stop before reading this frame")]],
+            record_sink=recorder, model_settings={"tag_stop_name": "A", "tag_stop_count": 1},
+        )
+        self.assertEqual(calls, 1)
+        rendered = "".join(choice["delta"].get("content") or ""
+                           for line in output.splitlines() if line.startswith("data: {")
+                           for choice in json.loads(line[6:]).get("choices", []))
+        self.assertEqual(rendered, "before<A>body</A>")
+        self.assertNotIn('"error"', output)
+        self.assertEqual(output.count("data: [DONE]"), 1)
+        self.assertEqual(recorder.get_payload()["records"][0]["badge_type"], "tag_stop")
+
+
+class RouteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_dashboard_persists_only_valid_stream_deadlines(self):
+        import tempfile
+
+        import httpx
+        import main
+        import runtime_state
+
+        with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+            state_file = str(Path(temp) / "web_state.json")
+            with patch.object(runtime_state, "STATE_FILE", state_file), \
+                 patch.object(main, "app_state", runtime_state.AppState()), \
+                 patch.object(main.config, "API_KEY", "offline-test"):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=main.app), base_url="http://offline",
+                ) as client:
+                    login = await client.post("/api/login", json={"password": "offline-test"})
+                    self.assertEqual(login.status_code, 200)
+                    page = await client.get("/")
+                    self.assertTrue('id="express_stream_timeout_minutes"' in page.text)
+                    key = "express_stream_timeout_minutes"
+                    route = "/api/settings"
+                    self.assertEqual((await client.get(route)).json()[key], 10)
+                    updated = await client.post(route, json={key: 20})
+                    self.assertEqual(updated.status_code, 200)
+                    self.assertEqual(updated.json()[key], 20)
+                    for value in (0, 241, True, 20.5, "20", None):
+                        self.assertEqual((await client.post(route, json={key: value})).status_code, 400)
+                    self.assertEqual(runtime_state.AppState().get_setting(key), 20)
+                    for timing, (lower, upper, fractional) in main.config.GENERATION_TIMING_RANGES.items():
+                        with self.subTest(timing=timing):
+                            self.assertTrue(f'id="{timing}" data-generation-timing' in page.text)
+                            value = lower + 0.5 if fractional else upper
+                            response = await client.post(route, json={timing: value})
+                            self.assertEqual(response.status_code, 200)
+                            self.assertEqual(runtime_state.AppState().get_generation_timing(timing), value)
+                            self.assertEqual((await client.post(route, json={timing: upper + 1})).status_code, 400)
+
+    async def test_parallel_identical_requests_share_one_upstream(self):
+        import httpx
+        from fastapi import FastAPI
+        from fastapi.responses import StreamingResponse
+        from unittest.mock import AsyncMock
+        import routes.chat_api as chat
+        from resumable import ResumableStore
+        from auth import get_api_key
+
+        app = FastAPI()
+        app.include_router(chat.router)
+        app.dependency_overrides[get_api_key] = lambda: "offline-test"
+        gate = asyncio.Event()
+        async def upstream():
+            await gate.wait()
+            yield event({"content": "shared"})
+            yield DONE_FRAME
+        mock = AsyncMock(side_effect=lambda *args: StreamingResponse(upstream()))
+        store = ResumableStore()
+        with patch.object(chat, "_call_upstream", mock), \
+             patch.object(chat, "resumable_enabled", return_value=True), \
+             patch.object(chat, "resumable_store", store):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://offline") as client:
+                payload = {"model": "gemini-4-argon", "stream": True, "messages": [{"role": "user", "content": "test"}]}
+                tasks = [asyncio.create_task(client.post("/v1/chat/completions", json=payload)) for _ in range(2)]
+                for _ in range(100):
+                    meta = await store.list_meta()
+                    if meta and meta[0]["readers"] == 2:
+                        break
+                    await asyncio.sleep(0.005)
+                gate.set()
+                responses = await asyncio.gather(*tasks)
+        self.assertEqual(mock.await_count, 1)
+        for response in responses:
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("shared", response.text)
+            self.assertEqual(response.headers["x-accel-buffering"], "no")
+        self.assertTrue(any(r.headers.get("x-resumable-replay") == "1" for r in responses))
+
+    async def test_model_override_ignores_frontend_xhigh(self):
+        import model_capabilities as mc
+        req = OpenAIRequest(model="gemini-4-argon", messages=[], reasoning_effort="xhigh")
+        resolved = mc.resolve_thinking(req.model, req, {"native_thinking_mode": "console", "thinking_g3_level": "medium"})
+        self.assertEqual(resolved["level"], "medium")
+        self.assertTrue(resolved["include_thoughts"])
+
+    async def test_explicit_frontend_strength_survives_prefill(self):
+        import model_capabilities as mc
+        for strength in ("low", "medium", "high"):
+            req = OpenAIRequest(model="gemini-4-argon", messages=[], reasoning_effort=strength)
+            resolved = mc.resolve_thinking(req.model, req,
+                {"native_thinking_mode": "request", "prefill_suppress_thinking": True}, prefill_active=True)
+            self.assertEqual(resolved["level"], strength)
+            self.assertTrue(resolved["include_thoughts"])
+
+
+if __name__ == "__main__":
+    unittest.main()
