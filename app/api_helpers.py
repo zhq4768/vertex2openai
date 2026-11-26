@@ -5,19 +5,32 @@ import math
 import random
 import uuid
 import asyncio
+from contextlib import aclosing
 import httpx
 import re
 from typing import List, Dict, Any, Optional
 
 from fastapi.responses import JSONResponse, StreamingResponse
 from google.genai import types
+from google.genai.errors import APIError
 
 from models import OpenAIRequest
+from express_resume import (
+    NATIVE_STREAM_BUDGET,
+    TAVERN_MAX_EXTRA_SEGMENTS,
+    TAVERN_REPLY_TOOL,
+    StreamTrace,
+    TextContinuation,
+    express_wire_args,
+    is_tavern_reply,
+    stream_express_content,
+)
 from message_processing import (
     convert_to_openai_format,
     _create_safety_ratings_html,
     strip_prefill_overlap,
     PrefillDeduper,
+    server_tool_part_metadata,
 )
 import config as app_config
 import model_capabilities as mc
@@ -30,6 +43,7 @@ from error_utils import (
     create_openai_error_response,
     _diagnose_express_error,
     extract_upstream_error,
+    _redact_continuation_tokens,
     extract_retry_after_seconds,
     _describe_empty_gemini_response,
     is_retryable_exception,
@@ -50,7 +64,10 @@ from call_tracker import (
     _chunk_has_model_token,
     CallTraceTracker,
 )
+from resumable import DONE_FRAME, is_real_output_frame
+from tag_stop import TagStop
 from synthetic_wrapper import (
+    DEFAULT_SYNTHETIC_TOOL_NAME,
     _BUILTIN_SEARCH_NAMES,
     extract_synthetic_content,
     is_builtin_search_tool,
@@ -116,7 +133,10 @@ def _safety_score_enabled() -> bool:
 # (错误诊断与重试退避工具已抽离至 error_utils.py 并于顶部兼容导出)
 
 
-def create_generation_config(request: OpenAIRequest) -> Dict[str, Any]:
+requested_output_budget = mc.requested_output_budget
+
+
+def create_generation_config(request: OpenAIRequest, *, mix_gemini_tools: bool = False) -> Dict[str, Any]:
     config: Dict[str, Any] = {}
 
     system_texts = []
@@ -208,7 +228,8 @@ def create_generation_config(request: OpenAIRequest) -> Dict[str, Any]:
     is_image_model = profile["is_image"]
 
     function_declarations = []
-    declared_search = False
+    declared_search = mix_gemini_tools and getattr(request, "enable_web_search", False) is True
+    builtin_tools = []
     for tool in (request.tools or []):
         if not isinstance(tool, dict):
             continue
@@ -224,6 +245,11 @@ def create_generation_config(request: OpenAIRequest) -> Dict[str, Any]:
 
         if is_builtin_search_tool(tool):
             declared_search = True
+            continue
+        if mix_gemini_tools and t_type in {"code_execution", "url_context", "google_maps", "retrieval"}:
+            settings_key = tool.get(t_type)
+            if isinstance(settings_key, dict):
+                builtin_tools.append({t_type: settings_key})
             continue
         if func_data is not None and fn_name and (t_type in ("", "function") or "function" in tool or "parameters" in tool):
             declaration = {
@@ -292,19 +318,30 @@ def create_generation_config(request: OpenAIRequest) -> Dict[str, Any]:
         elif function_declarations:
             tools_list.append({"function_declarations": function_declarations})
             active_function_names = [d["name"] for d in function_declarations]
-        elif not _tools_disabled and declared_search and profile.get("supports_search"):
-            tools_list.append({"google_search": {}})
+        if not _tools_disabled and not _forced_search:
+            if declared_search and (mix_gemini_tools or not function_declarations) and profile.get("supports_search"):
+                tools_list.append({"google_search": {}})
+            tools_list.extend(builtin_tools)
 
     mc.sanitize_sampling(config, profile)
 
     if config.get("max_output_tokens") is not None and not is_image_model:
         _fake_on = bool(app_state.get_setting("fake_streaming", app_config.FAKE_STREAMING_ENABLED))
         _is_real_stream = bool(getattr(request, "stream", False) and not _fake_on)
-        _clamped_max = mc.clamp_max_output_tokens(request.model or "", config["max_output_tokens"], is_real_stream=_is_real_stream)
-        if _clamped_max is not None:
-            config["max_output_tokens"] = _clamped_max
+        long_budget = None if _is_real_stream else mc.express_unary_long_decode_budget(
+            request.model, config["max_output_tokens"], settings
+        )
+        if long_budget is not None:
+            config["max_output_tokens"] = long_budget
+            config["automatic_continuation"] = True
         else:
-            config.pop("max_output_tokens", None)
+            _clamped_max = mc.clamp_max_output_tokens(
+                request.model, config["max_output_tokens"], is_real_stream=_is_real_stream
+            )
+            if _clamped_max is not None:
+                config["max_output_tokens"] = _clamped_max
+            else:
+                config.pop("max_output_tokens", None)
 
     if tools_list:
         config["tools"] = tools_list
@@ -396,6 +433,7 @@ def _summ_obj(obj: Any, width: int = 4000) -> str:
         s = json.dumps(compacted, ensure_ascii=False)
     except Exception:
         s = str(compacted)
+    s = _redact_continuation_tokens(s)
     s = re.sub(
         r'"(data|thoughtSignature|thought_signature|continuation_token|continuationToken)":\s*"[A-Za-z0-9+/=_-]{40,}"',
         r'"\1": "<长Base64已省略>"',
@@ -965,6 +1003,13 @@ def convert_chunk_to_openai(chunk: Any, model_name: str, response_id: str, candi
                 fc = getattr(part, "function_call", None)
                 sig = _signature_bytes(part, fc)
                 if fc is None:
+                    server_tool = server_tool_part_metadata(part)
+                    if server_tool is not None:
+                        ordinary_index = (indexer.record_ordinary_part(candidate_index, server_tool)
+                                          if indexer else len(ordinary_metadata))
+                        part_order.append({"type": "ordinary", "index": ordinary_index})
+                        ordinary_metadata.append(server_tool)
+                        continue
                     is_thought = getattr(part, "thought", None) is True
                     if (indexer and indexer.has_synthetic_hit(candidate_index)
                             and not is_thought
@@ -1272,6 +1317,14 @@ def _sse_chunk_has_visible_body(sse_line: str) -> bool:
     )
 
 
+class _IncompleteUnaryLongDecode(Exception):
+    """SDK 返回一元响应时仍处于续传状态。避免从头重跑已消耗的长生成。"""
+
+    code = 502
+    is_retryable = False
+    is_auth_or_billing = False
+
+
 class _MalformedSandboxFallback(Exception):
     """内部控制流异常：当抗截断沙箱在尚未产出任何可见正文前触发 MALFORMED_FUNCTION_CALL 时，0 等待就地切换为无沙箱原生模式重连。"""
     pass
@@ -1281,6 +1334,12 @@ _THINKING_CUTOFF_REWRITE_NUDGE = (
     "\n\n[Note: The previous attempt ran out of output length before delivering any reply text. "
     "Start writing the user-visible answer directly and keep any internal reasoning brief.]"
 )
+
+
+def _first_raw_finish_reason(response: Any) -> str:
+    candidates = getattr(response, "candidates", None) or []
+    reason = getattr(candidates[0], "finish_reason", None) if candidates else None
+    return str(getattr(reason, "name", reason) or "").strip().upper()
 
 
 def _is_max_tokens_finish(resp_or_chunk: Any) -> bool:
@@ -1314,6 +1373,33 @@ def _with_brief_reasoning_nudge(contents: List[Any]) -> List[Any]:
 # 统一多 Key 轮询 + 跨通道（Express ↔ Cookie）主备重试调度引擎
 # (CallTraceTracker 及凭证/思考格式化已抽离至 call_tracker.py)
 # ============================================================
+
+
+async def _stop_stream_at_tag(body, tag_stop: TagStop, tracker: CallTraceTracker):
+    async with aclosing(body):
+        async for frame in body:
+            if frame.startswith("data:") and frame[5:].strip() != "[DONE]":
+                payload = json.loads(frame[5:])
+                choices = payload.get("choices") or []
+                if len(choices) == 1:
+                    choice = choices[0]
+                    delta = choice.get("delta") or {}
+                    content = delta.get("content")
+                    if isinstance(content, str) and content:
+                        cutoff = tag_stop.cutoff(content)
+                        if cutoff is not None:
+                            tracker.tag_stop_reason = f"第 {tag_stop.count} 对 </{tag_stop.tag}>"
+                            delta["content"] = content[:cutoff]
+                            delta.pop("extra_content", None)
+                            choice["finish_reason"] = "stop"
+                            choice.pop("logprobs", None)
+                            payload.pop("usage", None)
+                            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                            break
+            yield frame
+        else:
+            return
+    yield DONE_FRAME
 
 
 async def execute_unified_completion(
@@ -1606,6 +1692,10 @@ async def execute_unified_completion(
     # ============================================================
     if request_obj.stream:
         fake_stream_on = bool(app_state.get_setting("fake_streaming", app_config.FAKE_STREAMING_ENABLED))
+        express_uses_unary = fake_stream_on or is_image_request
+        express_timeout_key = (
+            "express_fake_stream_timeout_minutes" if express_uses_unary else "express_stream_timeout_minutes"
+        )
 
         try:
             outer_keep_alive_interval = float(app_state.get_setting(
@@ -1659,17 +1749,28 @@ async def execute_unified_completion(
                     # ---------- 1A. 当前轮次使用 Express Key ----------
                     if target["channel"] == "express":
                         ctx, actual_prompt, _ = await _get_express_ctx(no_sandbox=sandbox_downgraded)
-                        spec = express_upstream.build_key_call_spec(ctx, target["key_record"])
+                        gen_config_dict = ctx["gen_config_dict"]
+                        timeout_key = (
+                            "express_unary_long_decode_timeout_minutes"
+                            if express_uses_unary and gen_config_dict.get("automatic_continuation")
+                            else express_timeout_key
+                        )
+                        timeout_minutes = app_state.get_generation_timing(timeout_key)
+                        spec = express_upstream.build_key_call_spec(
+                            ctx, target["key_record"], timeout_minutes=timeout_minutes,
+                        )
                         current_client = spec["client"]
                         model_to_call = spec["model_to_call"]
                         fallback_model = spec["fallback_model"]
                         fallback_client_factory = spec["fallback_client_factory"]
-                        gen_config_dict = ctx["gen_config_dict"]
                         prefill_text = ctx["prefill_text"]
                         exp_req_obj = ctx["request_obj"]
                         synth_tool_name = ctx.get("synthetic_tool_name", "")
 
-                        print(f"🚀 [上游请求] 正在使用 [{target['label']}] 调用 {model_to_call}（请求模型={request_obj.model}）。")
+                        print(
+                            f"🚀 [上游请求] 正在使用 [{target['label']}] 调用 {model_to_call}"
+                            f"（请求模型={request_obj.model}） | X-Server-Timeout={timeout_minutes * 60}s。"
+                        )
 
                         if fake_stream_on or is_image_request:
                             if is_image_request and attempt == 0:
@@ -1692,11 +1793,15 @@ async def execute_unified_completion(
                                 fake_call_t0 = time.monotonic()
                                 for _pin_try in range(2):
                                     fake_call_t0 = time.monotonic()
+                                    tracker.note_output_budget(unary_cfg.get("max_output_tokens"))
+                                    tracker.unary_long_decode = unary_cfg.get("automatic_continuation") is True
                                     api_call_task = asyncio.create_task(
                                         current_client.aio.models.generate_content(
                                             model=model_to_call,
-                                            contents=(_with_brief_reasoning_nudge(actual_prompt) if thinking_cutoff_rewritten else actual_prompt),
-                                            config=unary_cfg,
+                                            **express_wire_args(
+                                                _with_brief_reasoning_nudge(actual_prompt) if thinking_cutoff_rewritten else actual_prompt,
+                                                unary_cfg,
+                                            ),
                                         )
                                     )
                                     elapsed_hb = 0.0
@@ -1713,6 +1818,7 @@ async def execute_unified_completion(
                                             yield _make_keepalive_chunk()
                                     try:
                                         raw_gemini_response = await api_call_task
+                                        tracker.raw_finish_reason = _first_raw_finish_reason(raw_gemini_response)
                                         sampler.add(extract_gemini_chunk_debug_dict(raw_gemini_response))
                                         break
                                     except Exception as e_pin:
@@ -1730,6 +1836,8 @@ async def execute_unified_completion(
                                             continue
                                         raise
                                 fake_unary_elapsed = max(0.0, time.monotonic() - fake_call_t0)
+                                if tracker.raw_finish_reason == "CONTINUATION":
+                                    raise _IncompleteUnaryLongDecode("Long Decode 续传中断：未收到 Google 的最终一元响应。")
 
                                 if hasattr(raw_gemini_response, "prompt_feedback") and \
                                    hasattr(raw_gemini_response.prompt_feedback, "block_reason") and \
@@ -1755,12 +1863,15 @@ async def execute_unified_completion(
                                             print(f"🩹 [抗截断自愈] 模型 {model_to_call} 假流式触发工具解码异常，后续重试已自动剥离 compose_reply 切换为原生模式。")
                                     raise err_v
 
+                                synthetic_halt_reasons: list[str] = []
                                 openai_response_dict = convert_to_openai_format(
                                     raw_gemini_response,
                                     exp_req_obj.model,
                                     synthetic_tool_name=synth_tool_name,
                                     prefill_text=prefill_text,
+                                    synthetic_halt_reasons=synthetic_halt_reasons,
                                 )
+                                tracker.synthetic_halt_reason = next(iter(synthetic_halt_reasons), "")
                                 _ch0 = (openai_response_dict.get("choices") or [{}])[0]
                                 _msg0 = _ch0.get("message") or {}
                                 _raw_gen_chars = len(_msg0.get("content") or "")
@@ -1791,18 +1902,12 @@ async def execute_unified_completion(
                                     yield chunk_sse
                                 if app_state.get_setting("debug_outbound", False):
                                     print(f"🔎 [Express 响应原始结构] {sampler.dump()}")
-                                _raw_fr0 = ""
-                                _cands0 = getattr(raw_gemini_response, "candidates", None) or []
-                                if _cands0 and getattr(_cands0[0], "finish_reason", None) is not None:
-                                    _fv0 = _cands0[0].finish_reason
-                                    _raw_fr0 = str(getattr(_fv0, "name", _fv0) or "").strip().upper()
                                 tracker.finalize_success(
                                     target,
                                     is_cookie=False,
                                     ttft=None,
                                     gen_time=fake_unary_elapsed,
                                     finish_reason=_fin0,
-                                    raw_finish_reason=_raw_fr0,
                                     has_tool_calls=_has_tc0,
                                     has_usage=bool(usage_info["prompt_tokens"] or usage_info["completion_tokens"]),
                                     p_tk=usage_info["prompt_tokens"],
@@ -1836,31 +1941,89 @@ async def execute_unified_completion(
                             deduper: Optional[PrefillDeduper] = None
                             prefill_emitted: bool = not bool(prefill_text)
                             emitted_finish_reason: bool = False
+                            raw_p_max = raw_th_max = raw_out_max = raw_tool_p_max = raw_tot_max = raw_cached_max = 0
                             try:
                                 active_stream_cfg = gen_config_dict
-                                for _pin_try in range(4):
+                                text_continuation = None
+                                declarations = [
+                                    declaration for tool in gen_config_dict.get("tools", [])
+                                    for declaration in tool.get("function_declarations", [])
+                                ] if synth_tool_name == DEFAULT_SYNTHETIC_TOOL_NAME else []
+                                supports_text_continuation = (
+                                    synth_tool_name == TAVERN_REPLY_TOOL and is_tavern_reply(gen_config_dict)
+                                ) or (
+                                    len(declarations) == 1
+                                    and declarations[0].get("name") == DEFAULT_SYNTHETIC_TOOL_NAME
+                                )
+                                has_mixed_tools = (gen_config_dict.get("tool_config") or {}).get(
+                                    "include_server_side_tool_invocations", False)
+                                if (
+                                    supports_text_continuation
+                                    and not has_mixed_tools
+                                    and (exp_req_obj.n or 1) == 1
+                                    and (gen_config_dict.get("max_output_tokens") or 0) > NATIVE_STREAM_BUDGET
+                                    and gen_config_dict.get("automatic_continuation") is not False
+                                ):
+                                    text_continuation = TextContinuation(
+                                        gen_config_dict["max_output_tokens"], synth_tool_name,
+                                        app_state.get_generation_timing("express_text_segment_tokens"),
+                                    )
+                                previous_usage = (0, 0, 0, 0)
+                                previous_cached = 0
+                                first_reply_token_mono = None
+                                first_reply_start_mono = None
+                                received_reply_thought = False
+                                resume_retry_max = 0 if disable_retries else app_state.get_generation_timing("express_resume_retry_max")
+                                resume_retry_seconds = app_state.get_generation_timing("express_resume_retry_seconds")
+                                async def wait_for_resume(seconds):
+                                    deadline = time.monotonic() + seconds
+                                    while True:
+                                        if tracker.is_live_aborted():
+                                            raise asyncio.CancelledError
+                                        remaining = deadline - time.monotonic()
+                                        if remaining <= 0:
+                                            return
+                                        await asyncio.sleep(min(remaining, 0.25))
+
+                                for _pin_try in range(4 + (TAVERN_MAX_EXTRA_SEGMENTS if text_continuation else 0)):
                                     stream_gen_obj = None
                                     received_any_stream_chunk = False
                                     suppress_dup_reasoning = emitted_reasoning_any
                                     try:
+                                        continuing_text = bool(text_continuation and text_continuation.segments)
+                                        attempt_prefill = "" if continuing_text else prefill_text
+                                        deferred_length = False
+                                        stage_blocked = False
                                         stream_attempt_t0 = time.monotonic()
                                         first_tok_mono: Optional[float] = None
                                         saw_thought_stream = False
-                                        stream_gen_obj = await current_client.aio.models.generate_content_stream(
+                                        if not continuing_text:
+                                            original_stream_contents = actual_prompt
+                                            original_stream_config = active_stream_cfg
+                                            tracker.note_output_budget(active_stream_cfg.get("max_output_tokens"))
+                                            tracker.saw_continuation_token = False
+                                        tracker.raw_finish_reason = ""
+                                        native_trace = StreamTrace(stream_attempt_t0) if text_continuation else None
+                                        stream_gen_obj = stream_express_content(
+                                            current_client.aio.models,
                                             model=model_to_call,
                                             contents=actual_prompt,
                                             config=active_stream_cfg,
+                                            trace=native_trace,
+                                            text_followup=continuing_text,
+                                            retry_max=resume_retry_max,
+                                            retry_interval=resume_retry_seconds,
+                                            wait_retry=wait_for_resume,
                                         )
                                         tool_indexer = ToolCallIndexer(
                                             synthetic_tool_name=synth_tool_name,
-                                            prefill_text=prefill_text,
+                                            prefill_text=attempt_prefill,
                                         )
-                                        deduper = PrefillDeduper(prefill_text) if (prefill_text and (exp_req_obj.n or 1) == 1) else None
-                                        prefill_emitted = not bool(prefill_text)
+                                        deduper = PrefillDeduper(attempt_prefill) if (attempt_prefill and (exp_req_obj.n or 1) == 1) else None
+                                        prefill_emitted = not bool(attempt_prefill)
                                         emitted_finish_reason = False
                                         saw_upstream_finish_reason = False
                                         raw_upstream_finish_reason = ""
-                                        silent_eof_warning = False
                                         last_finish_reason_str = "stop"
                                         last_stream_chunk_obj = None
                                         raw_p_max, raw_th_max, raw_out_max, raw_tool_p_max, raw_tot_max, raw_cached_max = 0, 0, 0, 0, 0, 0
@@ -1872,13 +2035,19 @@ async def execute_unified_completion(
                                                 return
                                             received_any_stream_chunk = True
                                             last_stream_chunk_obj = chunk_item_call
-                                            for _cand_fr_chk in (getattr(chunk_item_call, "candidates", None) or []):
+                                            candidates = getattr(chunk_item_call, "candidates", None) or []
+                                            if not tracker.saw_continuation_token:
+                                                tracker.saw_continuation_token = any(
+                                                    getattr(candidate, "continuation_token", None) for candidate in candidates
+                                                )
+                                            for _cand_fr_chk in candidates:
                                                 _fr_val = getattr(_cand_fr_chk, "finish_reason", None)
                                                 if _fr_val is not None:
                                                     _fr_nm = str(getattr(_fr_val, "name", _fr_val) or "").strip().upper()
                                                     if _fr_nm and not _fr_nm.endswith("UNSPECIFIED"):
                                                         saw_upstream_finish_reason = True
                                                         raw_upstream_finish_reason = _fr_nm
+                                                        tracker.raw_finish_reason = _fr_nm
                                                         break
                                             _has_m_tok, _has_m_th = _chunk_has_model_token(
                                                 chunk_item_call, include_thoughts=tracker.include_thoughts
@@ -1905,7 +2074,9 @@ async def execute_unified_completion(
                                                     raw_cached_max = _ucached
 
                                             pf = getattr(chunk_item_call, "prompt_feedback", None)
-                                            if pf and getattr(pf, "block_reason", None) and not has_yielded_visible_body:
+                                            if pf and getattr(pf, "block_reason", None):
+                                                stage_blocked = True
+                                            if stage_blocked and not has_yielded_visible_body:
                                                 print(f"🔎 [Express 诊断] 模型={model_to_call} 触发拦截。原始响应样本：\n{sampler.dump()}")
                                                 raise ValueError(_describe_empty_gemini_response(chunk_item_call, model_to_call))
 
@@ -1976,13 +2147,23 @@ async def execute_unified_completion(
                                                         "model": exp_req_obj.model,
                                                         "choices": [{"index": 0, "delta": {"role": "assistant", "content": prefill_text}, "finish_reason": None}],
                                                     }
-                                                    yield f"data: {json.dumps(_pf, ensure_ascii=False)}\n\n"
+                                                    prefill_frame = f"data: {json.dumps(_pf, ensure_ascii=False)}\n\n"
+                                                    yield text_continuation.process_frame(prefill_frame) if text_continuation else prefill_frame
                                                 if '"finish_reason": null' not in sse_chunk and '"finish_reason":' in sse_chunk:
                                                     emitted_finish_reason = True
                                                     if '"finish_reason": "length"' in sse_chunk:
                                                         last_finish_reason_str = "length"
                                                     elif '"finish_reason": "tool_calls"' in sse_chunk:
                                                         last_finish_reason_str = "tool_calls"
+                                                if text_continuation is not None:
+                                                    hold_length = (
+                                                        raw_upstream_finish_reason == "MALFORMED_FUNCTION_CALL"
+                                                        or (continuing_text and raw_upstream_finish_reason == "MAX_TOKENS")
+                                                    ) and '"finish_reason": "length"' in sse_chunk
+                                                    if hold_length:
+                                                        deferred_length = True
+                                                        emitted_finish_reason = False
+                                                    sse_chunk = text_continuation.process_frame(sse_chunk, defer_finish=hold_length)
                                                 yield sse_chunk
                                             if tool_indexer.has_synthetic_halted(0):
                                                 _h_reason = tool_indexer.synthetic_halt_reason(0) or "闭合溢出"
@@ -2040,7 +2221,8 @@ async def execute_unified_completion(
                                                         "model": exp_req_obj.model,
                                                         "choices": [{"index": 0, "delta": {"role": "assistant", "content": prefill_text}, "finish_reason": None}],
                                                     }
-                                                    yield f"data: {json.dumps(_pf, ensure_ascii=False)}\n\n"
+                                                    prefill_frame = f"data: {json.dumps(_pf, ensure_ascii=False)}\n\n"
+                                                    yield text_continuation.process_frame(prefill_frame) if text_continuation else prefill_frame
                                                 _rem_delta: Dict[str, Any] = {}
                                                 if rem_synth:
                                                     _rem_delta["content"] = rem_synth
@@ -2052,7 +2234,8 @@ async def execute_unified_completion(
                                                         "model": exp_req_obj.model,
                                                         "choices": [{"index": 0, "delta": _rem_delta, "finish_reason": None}],
                                                     }
-                                                    yield f"data: {json.dumps(_rem_chunk, ensure_ascii=False)}\n\n"
+                                                    rem_frame = f"data: {json.dumps(_rem_chunk, ensure_ascii=False)}\n\n"
+                                                    yield text_continuation.process_frame(rem_frame) if text_continuation else rem_frame
 
                                         if deduper is not None and not deduper.done:
                                             tail = deduper.flush()
@@ -2071,7 +2254,8 @@ async def execute_unified_completion(
                                                         "model": exp_req_obj.model,
                                                         "choices": [{"index": 0, "delta": {"role": "assistant", "content": prefill_text}, "finish_reason": None}],
                                                     }
-                                                    yield f"data: {json.dumps(_pf, ensure_ascii=False)}\n\n"
+                                                    prefill_frame = f"data: {json.dumps(_pf, ensure_ascii=False)}\n\n"
+                                                    yield text_continuation.process_frame(prefill_frame) if text_continuation else prefill_frame
                                                 _tail = {
                                                     "id": response_id_for_stream,
                                                     "object": "chat.completion.chunk",
@@ -2079,7 +2263,8 @@ async def execute_unified_completion(
                                                     "model": exp_req_obj.model,
                                                     "choices": [{"index": 0, "delta": {"content": tail}, "finish_reason": None}],
                                                 }
-                                                yield f"data: {json.dumps(_tail, ensure_ascii=False)}\n\n"
+                                                tail_frame = f"data: {json.dumps(_tail, ensure_ascii=False)}\n\n"
+                                                yield text_continuation.process_frame(tail_frame) if text_continuation else tail_frame
 
                                         if rem_tool_deltas:
                                             has_yielded_visible_body = True
@@ -2104,6 +2289,99 @@ async def execute_unified_completion(
                                             }
                                             yield f"data: {json.dumps(_eof_tc_chunk, ensure_ascii=False)}\n\n"
 
+                                        # SDK 会清除已接续的中间结束标志，因此正常续传应以真正的结束标志收尾。
+                                        if text_continuation is not None:
+                                            overlap_tail = text_continuation.accept_text("", flush=True)
+                                            if overlap_tail:
+                                                tail_chunk = {
+                                                    "id": response_id_for_stream,
+                                                    "object": "chat.completion.chunk",
+                                                    "created": int(time.time()),
+                                                    "model": exp_req_obj.model,
+                                                    "choices": [{"index": 0, "delta": {"content": overlap_tail}, "finish_reason": None}],
+                                                }
+                                                yield f"data: {json.dumps(tail_chunk, ensure_ascii=False)}\n\n"
+
+                                        _ord_items, _ = tool_indexer.topology(0)
+                                        _gen_only_chars = sum(
+                                            len(it.get("text") or "") for it in _ord_items if it.get("kind") == "text"
+                                        )
+                                        stage_usage = _reconcile_usage_counts(
+                                            raw_p_max, raw_th_max, raw_out_max, raw_tool_p_max, raw_tot_max,
+                                            visible_chars=_gen_only_chars,
+                                        )
+                                        rejected_resume = native_trace.rejected_resume if native_trace else None
+                                        interrupted = native_trace.interrupted if native_trace else None
+                                        recovery_delay = native_trace.text_recovery_delay if native_trace else None
+                                        end_reason = (
+                                            f"HTTP {interrupted.code}" if isinstance(interrupted, APIError)
+                                            else "HTTP 400" if rejected_resume else raw_upstream_finish_reason
+                                        )
+                                        if text_continuation is not None:
+                                            p_tk, th_tk, out_tk, total_tk = stage_usage
+                                            if not any(stage_usage):
+                                                usage_status = "missing"
+                                            elif rejected_resume or interrupted or (_gen_only_chars and not out_tk):
+                                                usage_status = "partial"
+                                            else:
+                                                usage_status = "reported"
+                                            tracker.text_segment_usage.append({
+                                                "segment": text_continuation.segments + 1,
+                                                "max_output_tokens": active_stream_cfg.get("max_output_tokens"),
+                                                "finish_reason": end_reason,
+                                                "usage_status": usage_status,
+                                                "prompt_tokens": p_tk, "thoughts_tokens": th_tk,
+                                                "output_tokens": out_tk, "total_tokens": total_tk,
+                                            })
+                                        can_continue_text = (
+                                            text_continuation is not None and not stage_blocked
+                                            and not tool_indexer.has_synthetic_halted(0) and not tool_indexer.has_tool_calls(0)
+                                            and (rejected_resume is not None or deferred_length or recovery_delay is not None)
+                                        )
+                                        if can_continue_text:
+                                            if continuing_text:
+                                                reserve = active_stream_cfg["max_output_tokens"]
+                                            else:
+                                                successful_hops = max(1, native_trace.generated_hops)
+                                                reserve = NATIVE_STREAM_BUDGET * successful_hops
+                                            used_budget = max(reserve, stage_usage[1] + stage_usage[2])
+                                            followup = text_continuation.next_request(
+                                                original_stream_contents, original_stream_config, used_budget,
+                                            )
+                                            if followup is not None:
+                                                actual_prompt, active_stream_cfg = followup
+                                                previous_usage = tuple(a + b for a, b in zip(previous_usage, stage_usage))
+                                                previous_cached += min(stage_usage[0], raw_cached_max) if stage_usage[0] else raw_cached_max
+                                                if first_reply_start_mono is None:
+                                                    first_reply_start_mono = stream_attempt_t0
+                                                if first_reply_token_mono is None:
+                                                    first_reply_token_mono = first_tok_mono
+                                                received_reply_thought |= saw_thought_stream
+                                                tracker.text_continuation_segments = text_continuation.segments
+                                                cause = "续接 HTTP 400" if rejected_resume is not None else end_reason
+                                                delay_note = f" · 等待 {recovery_delay:.1f}s" if recovery_delay is not None else ""
+                                                print(
+                                                    f"🔁 [正文续写] {synth_tool_name} · {cause} · 开始第 {text_continuation.segments + 1} 段"
+                                                    f"{delay_note} · 完整上下文及已发送正文 · 单段预算 {active_stream_cfg['max_output_tokens']:,} tokens"
+                                                )
+                                                if recovery_delay is not None:
+                                                    await wait_for_resume(recovery_delay)
+                                                continue
+                                            if recovery_delay is not None:
+                                                native_trace.log("HTTP 503 · 停止正文续写（本段无新增正文或预算已用完）")
+                                        if rejected_resume is not None:
+                                            raise rejected_resume
+                                        if interrupted is not None:
+                                            raise interrupted
+
+                                        if raw_upstream_finish_reason == "CONTINUATION" or (
+                                            tracker.saw_continuation_token and not continuing_text and not saw_upstream_finish_reason
+                                            and not tool_indexer.has_synthetic_halted(0)
+                                        ):
+                                            raise httpx.RemoteProtocolError(
+                                                "Long Decode 续传中断：未收到 Google 的最终结束标志。"
+                                            )
+
                                         # 真流式全量空正文拦截：严格检查 has_yielded_visible_body（即使前面已吐出过 reasoning_content 思考块，只要可见正文/工具为 0 字，绝不当成成功结束！）
                                         if not has_yielded_visible_body:
                                             if raw_upstream_finish_reason == "MAX_TOKENS" and not thinking_cutoff_rewritten:
@@ -2123,13 +2401,20 @@ async def execute_unified_completion(
                                                 err_empty_stream.is_retryable = True
                                             raise err_empty_stream
 
+                                        if (not saw_upstream_finish_reason
+                                                and not tool_indexer.has_tool_calls(0)
+                                                and not tool_indexer.has_synthetic_halted(0)
+                                                and (not synth_tool_name or had_unclosed_synth_at_eof)):
+                                            raise httpx.RemoteProtocolError("上游流在结束标记前关闭，回复可能不完整。")
                                         if has_yielded_output and not emitted_finish_reason:
                                             _fin_reason = "tool_calls" if tool_indexer.has_tool_calls(0) else "stop"
-                                            if not saw_upstream_finish_reason and had_unclosed_synth_at_eof and not tool_indexer.has_synthetic_halted(0):
-                                                silent_eof_warning = True
+                                            if deferred_length:
+                                                _fin_reason = "length"
                                             last_finish_reason_str = _fin_reason
                                             _fin_delta_eof: Dict[str, Any] = {}
-                                            if not tool_indexer.has_emitted_extra(0):
+                                            if continuing_text and not tool_indexer.has_tool_calls(0):
+                                                _fin_delta_eof["extra_content"] = {"google": text_continuation.visible_metadata()}
+                                            elif deferred_length or not tool_indexer.has_emitted_extra(0):
                                                 _g_eof = tool_indexer.build_google_extra(0)
                                                 if _g_eof:
                                                     _fin_delta_eof["extra_content"] = {"google": _g_eof}
@@ -2155,22 +2440,24 @@ async def execute_unified_completion(
                                                 }
                                                 yield f"data: {json.dumps(_sig_chunk, ensure_ascii=False)}\n\n"
 
-                                        _ord_items, _ = tool_indexer.topology(0)
-                                        _gen_only_chars = sum(
-                                            len(it.get("text") or "") for it in _ord_items if it.get("kind") == "text"
-                                        )
                                         _stream_chars = (len(prefill_text) if prefill_text else 0) + _gen_only_chars
-
-                                        final_p_tk, final_th_tk, final_out_tk, final_t_tk = _reconcile_usage_counts(
-                                            raw_p_max,
-                                            raw_th_max,
-                                            raw_out_max,
-                                            raw_tool_p_max,
-                                            raw_tot_max,
-                                            visible_chars=_gen_only_chars,
+                                        if text_continuation is not None:
+                                            _stream_chars = sum(map(len, text_continuation.body))
+                                        final_p_tk, final_th_tk, final_out_tk, final_t_tk = (
+                                            prior + current for prior, current in zip(previous_usage, stage_usage)
                                         )
                                         final_comp_tk = final_th_tk + final_out_tk
-                                        final_cached_tk = min(final_p_tk, raw_cached_max) if final_p_tk > 0 else raw_cached_max
+                                        final_cached_tk = previous_cached + raw_cached_max
+                                        if final_p_tk > 0:
+                                            final_cached_tk = min(final_p_tk, final_cached_tk)
+                                        for stage in tracker.text_segment_usage if tracker.text_continuation_segments else ():
+                                            amounts = "上游未回传数字用量" if stage["usage_status"] == "missing" else (
+                                                f"输入 {stage['prompt_tokens']:,} · 思考 {stage['thoughts_tokens']:,}"
+                                                f" · 正文 {stage['output_tokens']:,} · 总计 {stage['total_tokens']:,} tokens"
+                                            )
+                                            if stage["usage_status"] == "partial":
+                                                amounts += "（部分回传）"
+                                            print(f"📊 [正文续写用量] 第 {stage['segment']} 段 · {stage['finish_reason'] or '无结束状态'} · {amounts}")
                                         if final_p_tk > 0 or final_comp_tk > 0:
                                             stats.add_tokens(final_p_tk, final_comp_tk, cached_tokens=final_cached_tk)
                                             _c_note = f" (缓存命中: {final_cached_tk})" if final_cached_tk > 0 else ""
@@ -2194,18 +2481,21 @@ async def execute_unified_completion(
                                         elapsed = time.time() - stream_start_ts
                                         if app_state.get_setting("debug_outbound", False):
                                             print(f"🔎 [Express 尾包原始结构] {sampler.dump()}")
-                                        _s_ttft = max(0.0, first_tok_mono - stream_attempt_t0) if first_tok_mono is not None else None
+                                        reply_start = first_reply_start_mono if first_reply_start_mono is not None else stream_attempt_t0
+                                        reply_first_token = first_reply_token_mono if first_reply_token_mono is not None else first_tok_mono
+                                        _s_ttft = max(0.0, reply_first_token - reply_start) if reply_first_token is not None else None
                                         _s_gen = (
-                                            max(0.0, stream_eof_mono - first_tok_mono)
-                                            if first_tok_mono is not None
-                                            else max(0.0, stream_eof_mono - stream_attempt_t0)
+                                            max(0.0, stream_eof_mono - reply_first_token)
+                                            if reply_first_token is not None
+                                            else max(0.0, stream_eof_mono - reply_start)
                                         )
+                                        tracker.synthetic_halt_reason = tool_indexer.synthetic_halt_reason(0)
                                         tracker.finalize_success(
                                             target,
                                             is_cookie=False,
                                             ttft=_s_ttft,
                                             gen_time=_s_gen,
-                                            saw_thought_stream=saw_thought_stream,
+                                            saw_thought_stream=saw_thought_stream or received_reply_thought,
                                             finish_reason=("tool_calls" if tool_indexer.has_tool_calls(0) else last_finish_reason_str),
                                             raw_finish_reason=raw_upstream_finish_reason,
                                             has_tool_calls=tool_indexer.has_tool_calls(0),
@@ -2219,8 +2509,6 @@ async def execute_unified_completion(
                                         if tool_indexer.has_synthetic_halted(0):
                                             _h_fin = tool_indexer.synthetic_halt_reason(0) or "闭合溢出"
                                             print(f"⚠️ [Express] {request_obj.model} | 抗截断保护提前收口（{_h_fin}）| 耗时 {elapsed:.1f}s")
-                                        elif silent_eof_warning:
-                                            print(f"⚠️ [Express] {request_obj.model} | 上游静默断流（未收到 finish_reason 且 compose_reply 未闭合）| 耗时 {elapsed:.1f}s")
                                         elif last_finish_reason_str == "length":
                                             _raw_fr_note = f"上游={raw_upstream_finish_reason}" if raw_upstream_finish_reason else "上游=length"
                                             print(f"⚠️ [Express] {request_obj.model} | 流式传输中断（{_raw_fr_note}）| 耗时 {elapsed:.1f}s")
@@ -2237,6 +2525,7 @@ async def execute_unified_completion(
                                             prefill_text = ctx_fb["prefill_text"]
                                             exp_req_obj = ctx_fb["request_obj"]
                                             synth_tool_name = ""
+                                            text_continuation = None
                                             print(
                                                 f"🩹 [抗截断自愈] 模型 {model_to_call} 在未产出可见正文前触发工具解码异常，"
                                                 "0 等待剥离 compose_reply 无感回退原生流式重连..."
@@ -2279,7 +2568,7 @@ async def execute_unified_completion(
                                                 pass
                             except asyncio.CancelledError:
                                 print(f"ℹ️ [客户端断开] 真流式响应期间客户端已断开，模型 {model_to_call} 的请求已安全终止。")
-                                tracker.finalize_cancelled(partial_output=any_output_yielded)
+                                tracker.finalize_cancelled(partial_output=any_output_yielded, by_console=tracker.is_live_aborted())
                                 raise
                             except Exception as e_stream_call:
                                 err_code, err_formatted = extract_upstream_error(e_stream_call)
@@ -2304,6 +2593,8 @@ async def execute_unified_completion(
                                                 _salvage_txt = deduper.feed(_salvage_txt)
                                             if not deduper.done:
                                                 _salvage_txt += deduper.flush()
+                                        if text_continuation is not None:
+                                            _salvage_txt = text_continuation.accept_text(_salvage_txt, flush=True)
                                         if _salvage_txt:
                                             if not prefill_emitted and prefill_text:
                                                 prefill_emitted = True
@@ -2314,8 +2605,17 @@ async def execute_unified_completion(
                                         yield f"data: {json.dumps({'id': response_id_for_stream, 'object': 'chat.completion.chunk', 'created': int(time.time()), 'model': exp_req_obj.model, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'length'}]}, ensure_ascii=False)}\n\n"
                                     stats.add_error()
                                     tracker.note_attempt_failure(target, err_code)
-                                    tracker.finalize_error(err_code, f"流式传输中途中断：{err_formatted}")
+                                    partial_usage = _reconcile_usage_counts(
+                                        raw_p_max, raw_th_max, raw_out_max, raw_tool_p_max, raw_tot_max
+                                    )[:3]
+                                    partial_usage = tuple(a + b for a, b in zip(previous_usage, partial_usage))
+                                    tracker.finalize_error(
+                                        err_code, f"流式传输中途中断：{err_formatted}",
+                                        partial_usage=partial_usage, cached_tk=previous_cached + raw_cached_max,
+                                    )
                                     print(f"❌ [Express 流式中断报错] 凭证=[{target['label']}] | 模型={request_obj.model} | HTTP {err_code} | {err_formatted[:2000]}")
+                                    error = create_openai_error_response(err_code, err_formatted[:2000], "upstream_error")
+                                    yield f"data: {json.dumps(error, ensure_ascii=False)}\n\n"
                                     yield "data: [DONE]\n\n"
                                     return
                                 attempt_failed = True
@@ -2339,7 +2639,7 @@ async def execute_unified_completion(
                                     tracker.finalize_cancelled(partial_output=any_output_yielded, by_console=True)
                                     return
                                 chunk_str = chunk_item.decode("utf-8", errors="replace") if isinstance(chunk_item, bytes) else str(chunk_item)
-                                if chunk_str.strip().startswith("data:") and '"chatcmpl-keepalive"' not in chunk_str:
+                                if not has_yielded_output and is_real_output_frame(chunk_str):
                                     has_yielded_output = True
                                     any_output_yielded = True
                                     tracker.note_live_phase("streaming", add_chars=max(1, len(chunk_str) // 4))
@@ -2383,6 +2683,8 @@ async def execute_unified_completion(
                                 tracker.note_attempt_failure(target, err_code)
                                 tracker.finalize_error(err_code, f"Studio 流式中途报错：{err_formatted}")
                                 print(f"❌ [Studio 流式中断报错] 凭证=[{target['label']}] | 模型={request_obj.model} | {err_formatted[:2000]}")
+                                error = create_openai_error_response(err_code, err_formatted[:2000], "upstream_error")
+                                yield f"data: {json.dumps(error, ensure_ascii=False)}\n\n"
                                 yield "data: [DONE]\n\n"
                                 return
                             attempt_failed = True
@@ -2454,7 +2756,15 @@ async def execute_unified_completion(
                     tracker.finalize_cancelled(partial_output=any_output_yielded, by_console=tracker.is_live_aborted())
                 tracker.finish_live()
 
-        return StreamingResponse(_unified_stream_generator(), media_type="text/event-stream")
+        body = _unified_stream_generator()
+        tag_stop = None
+        if (not is_image_request and not request_obj.tools and request_obj.tool_choice in (None, "none", "auto")
+                and not request_obj.response_format and (request_obj.n or 1) == 1):
+            tag_stop = TagStop.from_settings(app_state.get_effective_settings(tracker.model_display))
+        if tag_stop is not None:
+            body = _stop_stream_at_tag(body, tag_stop, tracker)
+        return StreamingResponse(body, media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
     # ============================================================
     # 分支二：非流式请求（支持多 Key 轮询与跨通道 Cookie 互备）
@@ -2488,7 +2798,12 @@ async def execute_unified_completion(
             # ---------- 2A. 当前轮次使用 Express Key ----------
             if target["channel"] == "express":
                 ctx, actual_prompt, _ = await _get_express_ctx(no_sandbox=sandbox_downgraded)
-                spec = express_upstream.build_key_call_spec(ctx, target["key_record"])
+                timeout_key = (
+                    "express_unary_long_decode_timeout_minutes" if ctx["gen_config_dict"].get("automatic_continuation")
+                    else "express_unary_timeout_minutes"
+                )
+                timeout_minutes = app_state.get_generation_timing(timeout_key)
+                spec = express_upstream.build_key_call_spec(ctx, target["key_record"], timeout_minutes=timeout_minutes)
                 current_client = spec["client"]
                 model_to_call = spec["model_to_call"]
                 fallback_model = spec["fallback_model"]
@@ -2504,6 +2819,8 @@ async def execute_unified_completion(
                     response_obj_call = None
                     sampler = _RawSampler()
                     unary_cfg = strip_stream_fc_args_from_config(gen_config_dict)
+                    tracker.note_output_budget(unary_cfg.get("max_output_tokens"))
+                    tracker.unary_long_decode = unary_cfg.get("automatic_continuation") is True
                     ns_call_t0 = time.monotonic()
                     for _pin_try in range(2):
                         ns_call_t0 = time.monotonic()

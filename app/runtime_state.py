@@ -246,6 +246,12 @@ class AppState:
                 return copy.deepcopy(app_config.DEFAULT_SETTINGS[key])
             return default
 
+    def get_generation_timing(self, key: str) -> int | float:
+        value = self.get_setting(key)
+        if app_config.valid_generation_timing(key, value):
+            return value
+        return app_config.DEFAULT_SETTINGS[key]
+
     def update_settings(self, patch: dict) -> dict:
         """合并更新设置，只接受已知键，返回更新后的完整设置。"""
         if not isinstance(patch, dict):

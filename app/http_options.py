@@ -3,6 +3,7 @@ import ssl
 import httpx
 from google.genai import types
 import config as app_config
+from express_resume import log_stream_request, log_stream_response
 
 try:
     import aiohttp  # noqa: F401
@@ -13,7 +14,6 @@ except ImportError:
 # Google GenAI SDK 的 HttpOptions.timeout 单位为毫秒（1_800_000 ms = 30 分钟），
 # 同时通过 X-Server-Timeout 透传给 Google 上游，防止长文写作与深思考在 10 分钟处被掐断。
 DEFAULT_TIMEOUT_MS = 1_800_000
-DEFAULT_HTTPX_TIMEOUT = httpx.Timeout(connect=30.0, read=1800.0, write=30.0, pool=10.0)
 
 
 def get_http_options(
@@ -21,7 +21,7 @@ def get_http_options(
     timeout_ms: int = DEFAULT_TIMEOUT_MS,
 ) -> types.HttpOptions:
     """构造 google-genai HTTP 选项：长思考超时、代理、自定义证书、base_url。"""
-    client_args = {"timeout": DEFAULT_HTTPX_TIMEOUT}
+    client_args = {"timeout": httpx.Timeout(connect=30.0, read=timeout_ms / 1000, write=30.0, pool=10.0)}
     if app_config.PROXY_URL:
         client_args["proxy"] = app_config.PROXY_URL
     if app_config.SSL_CERT_FILE:
@@ -37,6 +37,7 @@ def get_http_options(
             async_client_args["ssl"] = ssl.create_default_context(cafile=app_config.SSL_CERT_FILE)
     else:
         async_client_args = dict(client_args)
+        async_client_args["event_hooks"] = {"request": [log_stream_request], "response": [log_stream_response]}
 
     options = {
         "timeout": timeout_ms,

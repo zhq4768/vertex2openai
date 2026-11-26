@@ -1705,12 +1705,18 @@ async def _execute_stream_request_generator(
         return
 
 
+def _note_sent_budget(telemetry: Optional[dict], body: dict) -> None:
+    if telemetry is not None:
+        telemetry["sent_max_tokens"] = body["variables"].get("generationConfig", {}).get("maxOutputTokens")
+
+
 async def _collect_full_response_once(
     project_id, base_model_name, request_obj, headers, client_kwargs,
     fastapi_request, prefill_active: bool = False,
     force_search: bool = False, strip_thoughts: bool = False,
     sandbox_spec: Optional[SyntheticSandboxSpec] = None,
     fallback_body: Any = None,
+    telemetry: Optional[dict] = None,
 ) -> dict:
     """流式取回 batchGraphql 完整响应（供假流式与生图使用）：
     采用 client.stream 边收边喂给 FunctionCallStreamAssembler，遇到闭合死循环时毫秒级主动断流止损，
@@ -1729,6 +1735,7 @@ async def _collect_full_response_once(
             )
             req_headers = build_headers(_get_cookie_string()) or headers
             fb_latched = False
+            _note_sent_budget(telemetry, body)
             post_t0 = time.monotonic()
             async with httpx.AsyncClient(**client_kwargs) as client:
                 response = await client.post(BATCH_GRAPHQL_URL, headers=req_headers, json=body)
@@ -1741,6 +1748,7 @@ async def _collect_full_response_once(
                         resolved_fb = await resolved_fb
                     print("⚠️ [Studio] 当前模型/协议拒绝原生函数 Schema；已自动剥离控制指令并降级为纯文本观测。")
                     post_t0 = time.monotonic()
+                    _note_sent_budget(telemetry, resolved_fb)
                     response = await client.post(BATCH_GRAPHQL_URL, headers=req_headers, json=resolved_fb)
             post_elapsed = max(0.0, time.monotonic() - post_t0)
 
@@ -1848,6 +1856,9 @@ async def _collect_full_response_once(
             if synth_text or fc_assembler.synthetic_hit:
                 full_text = synth_text
 
+            if telemetry is not None:
+                telemetry["raw_finish_reason"] = str(finish_raw or "")
+                telemetry["synthetic_halt_reason"] = fc_assembler.synthetic_halt_reason or next(iter(synth_extra_halted), "")
             has_valid_body = bool(full_text.strip() or (synth_prefill and full_text))
             if auth_error and not has_valid_body:
                 return {"kind": "cookie_error", "status_code": 403, "message": auth_error}
@@ -2000,8 +2011,9 @@ class CookieProxyUpstream(BaseUpstream):
         sandbox_spec.prefill_text = prefill_text or ""
         sandbox_spec.has_prefill = bool(prefill_active)
 
+        read_timeout = app_state.get_generation_timing("cookie_read_timeout_minutes") * 60
         client_kwargs = {
-            "timeout": httpx.Timeout(connect=30.0, read=1800.0, write=30.0, pool=10.0),
+            "timeout": httpx.Timeout(connect=30.0, read=read_timeout, write=30.0, pool=10.0),
             "follow_redirects": True,
         }
         if app_config.PROXY_URL:
@@ -2022,6 +2034,8 @@ class CookieProxyUpstream(BaseUpstream):
             prefill_active=prefill_active,
         )
         strip_thoughts = bool(_tk.get("mode") and not _tk.get("include_thoughts", True))
+        if prefill_active and strip_thoughts:
+            print("🧠 [预填充兼容] 已按当前思考配置压制原生思考。")
 
         is_image = _profile["is_image"]
         fake_stream_enabled = bool(app_state.get_setting("fake_streaming", app_config.FAKE_STREAMING_ENABLED))
@@ -2069,11 +2083,13 @@ class CookieProxyUpstream(BaseUpstream):
                     )
                     fb_msgs = _clean_fb_msgs
                 fb_req = request_obj.model_copy(update={"messages": fb_msgs})
-            return await build_batch_graphql_body_async(
+            fallback = await build_batch_graphql_body_async(
                 project_id, base_model_name, fb_req,
                 prefill_active=prefill_active, force_search=force_builtin_search,
                 native_tools=False, sandbox_spec=None, enable_stream_fc_args=False,
             )
+            _note_sent_budget(telemetry, fallback)
+            return fallback
 
         # ---------- 1. 假流式（生图或开启假流式） ----------
         if is_stream and (is_image or (fake_stream_enabled and not native_custom_tools)):
@@ -2102,7 +2118,7 @@ class CookieProxyUpstream(BaseUpstream):
                         project_id, base_model_name, request_obj, headers, client_kwargs,
                         fastapi_request, prefill_active=prefill_active,
                         force_search=force_builtin_search, strip_thoughts=strip_thoughts,
-                        sandbox_spec=sandbox_spec, fallback_body=fake_fb,
+                        sandbox_spec=sandbox_spec, fallback_body=fake_fb, telemetry=telemetry,
                     )
                 )
                 try:
@@ -2196,6 +2212,7 @@ class CookieProxyUpstream(BaseUpstream):
                     prefill_active=prefill_active, force_search=force_builtin_search,
                     native_tools=True, sandbox_spec=sandbox_spec, enable_stream_fc_args=False,
                 )
+                _note_sent_budget(telemetry, body)
                 fallback_body = (
                     (lambda: _build_clean_fallback_body(native_fallback_state))
                     if (native_custom_tools or sandbox_spec.enabled)
@@ -2374,10 +2391,7 @@ class CookieProxyUpstream(BaseUpstream):
                                     )
                                     yield _make_openai_chunk(response_id, model_display, reasoning_content=data)
                                 elif status == "api_error_text":
-                                    if telemetry is not None:
-                                        telemetry["midstream_error"] = str(data)
-                                    print(f"❌ [Studio 流中断报错] 模型={base_model_name} | {data[:2000]}")
-                                    yield _make_openai_chunk(response_id, model_display, content=f"\n[Studio API 错误] {data}")
+                                    raise CookieAttemptError(502, str(data), is_retryable=False, is_auth_or_billing=False)
                                 elif status == "image":
                                     if first_tok_t0 is None:
                                         first_tok_t0 = time.monotonic()
@@ -2414,6 +2428,8 @@ class CookieProxyUpstream(BaseUpstream):
 
                             elif status == "finish":
                                 finish_raw = data
+                                if telemetry is not None:
+                                    telemetry["raw_finish_reason"] = str(data or "")
                             elif status == "safety":
                                 _sh = _safety_html_if_enabled(data)
                                 if _sh:
@@ -2431,14 +2447,7 @@ class CookieProxyUpstream(BaseUpstream):
                                     _salv_out = deduper.feed(_salv_ck) if deduper else _salv_ck
                                     if _salv_out:
                                         yield _make_openai_chunk(response_id, model_display, content=_salv_out)
-                                if telemetry is not None:
-                                    telemetry["midstream_error"] = str(data)
-                                    telemetry["error_code"] = 403
-                                stats.add_error()
-                                yield _make_openai_chunk(response_id, model_display, content=f"[Studio 权限错误] {data}")
-                                yield _make_openai_chunk(response_id, model_display, finish_reason="length")
-                                yield "data: [DONE]\n\n"
-                                return
+                                raise CookieAttemptError(403, str(data), is_retryable=False, is_auth_or_billing=True)
 
                             elif status in ("retryable_error", "fatal_error"):
                                 if not has_yielded_to_client:
@@ -2453,14 +2462,8 @@ class CookieProxyUpstream(BaseUpstream):
                                     _salv_out2 = deduper.feed(_salv_ck2) if deduper else _salv_ck2
                                     if _salv_out2:
                                         yield _make_openai_chunk(response_id, model_display, content=_salv_out2)
-                                if telemetry is not None:
-                                    telemetry["midstream_error"] = str(data)
-                                    telemetry["error_code"] = 503 if status == "retryable_error" else 400
-                                stats.add_error()
-                                yield _make_openai_chunk(response_id, model_display, content=f"\n[Studio 错误] {data}")
-                                yield _make_openai_chunk(response_id, model_display, finish_reason="length")
-                                yield "data: [DONE]\n\n"
-                                return
+                                err_code = 503 if status == "retryable_error" else 400
+                                raise CookieAttemptError(err_code, str(data), is_retryable=False, is_auth_or_billing=False)
 
                     finally:
                         if hasattr(stream_gen, "aclose"):
@@ -2526,6 +2529,10 @@ class CookieProxyUpstream(BaseUpstream):
                         tool_call_index += 1
                         got_tool_call = True
 
+                    if telemetry is not None:
+                        telemetry["synthetic_halt_reason"] = fc_assembler.synthetic_halt_reason
+                    if str(finish_raw or "").upper() == "CONTINUATION":
+                        raise CookieAttemptError(502, "Long Decode 续传中断：Cookie 通道未接收下一段。")
                     if not got_text and not got_tool_call:
                         detail = f"finishReason={finish_raw or '无'}"
                         if blocked_msg:
@@ -2664,6 +2671,7 @@ class CookieProxyUpstream(BaseUpstream):
                     prefill_text=prefill_text,
                 )
 
+            _note_sent_budget(telemetry, body)
             ns_post_t0 = time.monotonic()
             async with httpx.AsyncClient(**client_kwargs) as client:
                 post_task = asyncio.create_task(
@@ -2904,6 +2912,7 @@ class CookieProxyUpstream(BaseUpstream):
                 telemetry["gen_time"] = ns_post_elapsed
                 telemetry["finish_reason"] = finish_reason
                 telemetry["raw_finish_reason"] = str(finish_raw or "")
+                telemetry["synthetic_halt_reason"] = fc_assembler.synthetic_halt_reason or next(iter(synth_extra_halted_ns), "")
                 telemetry["tool_calls"] = bool(tool_calls)
                 telemetry["out_chars"] = len(full_text)
                 telemetry["has_usage"] = bool(p_u_ns > 0 or th_u_ns > 0 or out_u_ns > 0)

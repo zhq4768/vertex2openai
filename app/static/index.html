@@ -912,6 +912,20 @@
 
               <div id="imageNote" class="note-box"></div>
             </div>
+            <details class="glass-card" style="margin-top:14px;padding:15px 18px;">
+              <summary class="card-title">正文预算、截停与采样</summary>
+                  <div class="form-grid-2" style="margin-bottom:12px;">
+                    <div class="field-group"><label class="field-label" for="default_max_tokens">默认输出上限（留空由模型决定）</label><input id="default_max_tokens" min="1" step="1" type="number" class="field-input num" oninput="onParamChange()" /></div>
+                    <div class="field-group"><label class="field-label" for="default_temperature">默认 temperature</label><input id="default_temperature" min="0" step="any" type="number" class="field-input num" oninput="onParamChange()" /></div>
+                    <div class="field-group"><label class="field-label" for="default_top_p">默认 top_p</label><input id="default_top_p" min="0" max="1" step="any" type="number" class="field-input num" oninput="onParamChange()" /></div>
+                    <div class="field-group"><label class="field-label" for="sampling_policy">采样下发方式</label><select id="sampling_policy" class="field-input" onchange="onParamChange()"><option value="auto">自动</option><option value="deprecated">强制剥离</option><option value="allowed">强制保留</option></select></div>
+                    <div class="field-group"><label class="field-label" for="tag_stop_name">截停标签（留空关闭）</label><input id="tag_stop_name" maxlength="64" class="field-input" oninput="onParamChange()" /></div>
+                    <div class="field-group"><label class="field-label" for="tag_stop_count">完整标签对次数</label><input id="tag_stop_count" min="1" max="999" step="1" type="number" class="field-input num" oninput="onParamChange()" /></div>
+                    <div class="field-group"><label class="field-label" for="tag_stop_exempt">豁免标签</label><input id="tag_stop_exempt" maxlength="64" class="field-input" oninput="onParamChange()" /></div>
+                    <label class="field-label"><input type="checkbox" id="express_unary_long_decode" onchange="onParamChange()" /> Gemini 4 非流式／假流式超长自动续接</label>
+                    <label class="field-label"><input type="checkbox" id="prefill_cot_guard" onchange="onParamChange()" /> 预填充思考闭合保护</label>
+                  </div>
+            </details>
           </div>
 
           <!-- Sub-tab B: Global Infrastructure (ALL 16 REAL SETTINGS) -->
@@ -1017,6 +1031,12 @@
                       <input id="retry_backoff_seconds" type="number" step="0.5" class="field-input num" oninput="onParamChange()" />
                     </div>
                   </div>
+                  <div class="form-grid-2" style="margin-bottom:12px;">
+                    <div class="field-group"><label class="field-label" for="express_resume_retry_max">Express 续传重试次数</label><input id="express_resume_retry_max" data-generation-timing min="0" max="20" step="1" required type="number" class="field-input num" oninput="onParamChange()" /></div>
+                    <div class="field-group"><label class="field-label" for="express_resume_retry_seconds">Express 续传首次等待（秒）</label><input id="express_resume_retry_seconds" data-generation-timing min="0" max="300" step="1" required type="number" class="field-input num" oninput="onParamChange()" /></div>
+                    <div class="field-group"><label class="field-label" for="express_text_segment_tokens">Express 正文续写单段上限</label><input id="express_text_segment_tokens" data-generation-timing min="1024" max="65536" step="1" required type="number" class="field-input num" oninput="onParamChange()" /></div>
+                  </div>
+                  <p class="card-sub">0 次关闭额外续传重试。正文续写上限默认为 32,768 tokens；503 无可用检查点时，专用正文工具可用已交付前文继续写。</p>
                   <div class="setting-item">
                     <div class="setting-row">
                       <div class="setting-info">
@@ -1108,6 +1128,22 @@
                     </div>
                   </div>
 
+                  <details style="margin-bottom:12px;">
+                    <summary class="field-label">请求期限与续传缓冲</summary>
+                  <div class="form-grid-2" style="margin-bottom:12px;">
+                    <div class="field-group"><label class="field-label" for="express_stream_timeout_minutes">Express 真流式期限（分钟）</label><input id="express_stream_timeout_minutes" data-generation-timing min="1" max="240" step="1" required type="number" class="field-input num" oninput="onParamChange()" /></div>
+                    <div class="field-group"><label class="field-label" for="express_fake_stream_timeout_minutes">Express 假流式期限（分钟）</label><input id="express_fake_stream_timeout_minutes" data-generation-timing min="1" max="240" step="1" required type="number" class="field-input num" oninput="onParamChange()" /></div>
+                    <div class="field-group"><label class="field-label" for="express_unary_timeout_minutes">Express 非流式期限（分钟）</label><input id="express_unary_timeout_minutes" data-generation-timing min="1" max="240" step="1" required type="number" class="field-input num" oninput="onParamChange()" /></div>
+                    <div class="field-group"><label class="field-label" for="express_unary_long_decode_timeout_minutes">Express 超长一元期限（分钟）</label><input id="express_unary_long_decode_timeout_minutes" data-generation-timing min="1" max="240" step="1" required type="number" class="field-input num" oninput="onParamChange()" /></div>
+                    <div class="field-group"><label class="field-label" for="cookie_read_timeout_minutes">Cookie 读超时（分钟）</label><input id="cookie_read_timeout_minutes" data-generation-timing min="1" max="240" step="1" required type="number" class="field-input num" oninput="onParamChange()" /></div>
+                    <div class="field-group"><label class="field-label" for="unary_buffer_wait_minutes">常规一元缓冲等待（分钟）</label><input id="unary_buffer_wait_minutes" data-generation-timing min="1" max="240" step="1" required type="number" class="field-input num" oninput="onParamChange()" /></div>
+                    <div class="field-group"><label class="field-label" for="express_unary_wait_minutes">Express 超长一元缓冲等待（分钟）</label><input id="express_unary_wait_minutes" data-generation-timing min="1" max="240" step="1" required type="number" class="field-input num" oninput="onParamChange()" /></div>
+                    <div class="field-group"><label class="field-label" for="resumable_active_timeout_minutes">断线后任务最久保留（分钟，0 表示不限）</label><input id="resumable_active_timeout_minutes" data-generation-timing min="0" max="1440" step="1" required type="number" class="field-input num" oninput="onParamChange()" /></div>
+                    <div class="field-group"><label class="field-label" for="resumable_disconnect_grace_seconds">出字前断连宽限（秒）</label><input id="resumable_disconnect_grace_seconds" data-generation-timing min="0" max="300" step="0.5" required type="number" class="field-input num" oninput="onParamChange()" /></div>
+                    <div class="field-group"><label class="field-label" for="resumable_delivered_ttl_seconds">已交付缓冲保留（秒）</label><input id="resumable_delivered_ttl_seconds" data-generation-timing min="0" max="86400" step="1" required type="number" class="field-input num" oninput="onParamChange()" /></div>
+                    <div class="field-group"><label class="field-label" for="resumable_early_error_ttl_seconds">早期失败缓冲保留（秒）</label><input id="resumable_early_error_ttl_seconds" data-generation-timing min="0" max="86400" step="1" required type="number" class="field-input num" oninput="onParamChange()" /></div>
+                  </div>
+                  </details>
                   <div class="setting-item">
                     <div class="setting-row">
                       <div class="setting-info">

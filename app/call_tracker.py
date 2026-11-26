@@ -222,6 +222,16 @@ class CallTraceTracker:
         fake_on = bool(app_state.get_setting("fake_streaming", app_config.FAKE_STREAMING_ENABLED))
 
         eff_settings = app_state.get_effective_settings(self.model_display)
+        self.requested_max_tokens, self.max_tokens_source = mc.requested_output_budget(request_obj, eff_settings)
+        self.sent_max_tokens: Optional[int] = None
+        self.unary_long_decode = False
+        self.upstream_started = False
+        self.raw_finish_reason = ""
+        self.synthetic_halt_reason = ""
+        self.tag_stop_reason = ""
+        self.saw_continuation_token = False
+        self.text_continuation_segments = 0
+        self.text_segment_usage: list[dict[str, Any]] = []
         msgs = getattr(request_obj, "messages", None) or []
         rough_prefill = bool(
             msgs
@@ -253,6 +263,7 @@ class CallTraceTracker:
             self.mode_class = "pill-mint"
             self.is_unary = False
 
+        self.express_mode = (self.is_unary, self.mode_label, self.mode_class)
         self.retries = 0
         self.retry_wait_total = 0.0
         self.unique_creds: List[str] = []
@@ -343,6 +354,12 @@ class CallTraceTracker:
             self.thinking_label, self.think_style, self.include_thoughts = _format_thinking_for_record(
                 tel["thinking_resolved"]
             )
+        if "sent_max_tokens" in tel:
+            self.note_output_budget(tel["sent_max_tokens"])
+        if "raw_finish_reason" in tel:
+            self.raw_finish_reason = tel["raw_finish_reason"]
+        if "synthetic_halt_reason" in tel:
+            self.synthetic_halt_reason = tel["synthetic_halt_reason"]
         if "is_unary" in tel:
             self.is_unary = bool(tel["is_unary"])
         if tel.get("mode_label"):
@@ -363,7 +380,36 @@ class CallTraceTracker:
             sandbox_active=self.sandbox,
         )
 
+    def note_output_budget(self, max_tokens: Optional[int]) -> None:
+        self.upstream_started = True
+        self.sent_max_tokens = max_tokens
+
+    def output_diagnostics(self) -> dict:
+        return {
+            "requested_max_tokens": self.requested_max_tokens,
+            "max_tokens_source": self.max_tokens_source if self.requested_max_tokens is not None else "",
+            "sent_max_tokens": self.sent_max_tokens,
+            "upstream_started": self.upstream_started,
+            "raw_finish_reason": self.raw_finish_reason,
+            "synthetic_halt_reason": self.synthetic_halt_reason,
+            "tag_stop_reason": self.tag_stop_reason,
+            "saw_continuation_token": self.saw_continuation_token,
+            "text_continuation_segments": self.text_continuation_segments,
+            "text_segment_usage": list(self.text_segment_usage),
+            "unary_long_decode": self.unary_long_decode,
+        }
+
     def note_attempt_start(self, target: dict) -> None:
+        if target.get("channel") == "express":
+            self.is_unary, self.mode_label, self.mode_class = self.express_mode
+        self.sent_max_tokens = None
+        self.unary_long_decode = False
+        self.upstream_started = False
+        self.raw_finish_reason = ""
+        self.synthetic_halt_reason = ""
+        self.saw_continuation_token = False
+        self.text_continuation_segments = 0
+        self.text_segment_usage.clear()
         short = _short_cred_name(target)
         ch = "cookie" if target.get("channel") == "cookie" else "express"
         self.last_cred_short = short
@@ -442,7 +488,9 @@ class CallTraceTracker:
             cred_note = note[:16] if note else "标准模式"
 
         is_trunc = (str(finish_reason or "").lower() == "length")
-        if is_trunc:
+        if self.synthetic_halt_reason:
+            badge_type = "synthetic_halt"
+        elif is_trunc:
             badge_type = "trunc"
         elif self.retries > 0:
             badge_type = "retry_ok"
@@ -456,7 +504,8 @@ class CallTraceTracker:
 
         tps: Optional[float] = None
         tps_approx = False
-        if has_usage:
+        usage_incomplete = any(stage["usage_status"] != "reported" for stage in self.text_segment_usage)
+        if has_usage and not usage_incomplete:
             if not self.is_unary:
                 streamed_tk = (th_tk + out_tk) if (self.include_thoughts and saw_thought_stream) else out_tk
                 if clean_gen >= 0.12 and streamed_tk > 0:
@@ -496,14 +545,15 @@ class CallTraceTracker:
         if has_usage:
             spd_txt = f"，速度 <b>{'≈' if tps_approx else ''}{tps:.1f} tok/s</b>" if tps else ""
             cache_txt = f"（隐式缓存命中 <b>{clean_cached:,}</b> / {cache_pct:.1f}%）" if clean_cached > 0 else ""
+            label = "已回传 Token 合计（部分分段缺失）" if usage_incomplete else "Token 明细"
             parts_det.append(
-                f"Token 明细：输入 <b>{p_tk:,}</b>{cache_txt} · 思考 <b>{th_tk:,}</b> · 正文 <b>{out_tk:,}</b>（共 {p_tk + th_tk + out_tk:,} Tokens{spd_txt}）。"
+                f"{label}：输入 <b>{p_tk:,}</b>{cache_txt} · 思考 <b>{th_tk:,}</b> · 正文 <b>{out_tk:,}</b>（共 {p_tk + th_tk + out_tk:,} Tokens{spd_txt}）。"
             )
         elif is_cookie:
             ch_txt = f"，正文共 <b>{out_chars:,}</b> 字符" if out_chars > 0 else ""
             parts_det.append(f"Cookie 私有接口不回传 Token 统计{ch_txt}。")
 
-        raw_fr_up = str(raw_finish_reason or "").strip().upper()
+        raw_fr_up = str(raw_finish_reason or self.raw_finish_reason).strip().upper()
         if is_trunc:
             if raw_fr_up in ("MALFORMED_FUNCTION_CALL", "MALFORMED_RESPONSE", "UNEXPECTED_TOOL_CALL"):
                 parts_det.append(
@@ -530,6 +580,7 @@ class CallTraceTracker:
         )
         call_recorder.record(
             {
+                **self.output_diagnostics(),
                 "time": t_short,
                 "full_time": t_full,
                 "group": "ok",
@@ -573,7 +624,10 @@ class CallTraceTracker:
             created_at=self.created_wall,
         )
 
-    def finalize_error(self, err_code: int, err_msg: str, preflight: bool = False) -> None:
+    def finalize_error(
+        self, err_code: int, err_msg: str, preflight: bool = False,
+        *, partial_usage: Optional[tuple[int, int, int]] = None, cached_tk: int = 0,
+    ) -> None:
         if self.finalized:
             return
         self.finalized = True
@@ -591,6 +645,8 @@ class CallTraceTracker:
         parts_det: List[str] = []
         if self.failed_steps:
             parts_det.append(f"尝试轨迹：{' → '.join(self.failed_steps)}。")
+        p_tk, th_tk, out_tk = partial_usage or (0, 0, 0)
+        cached_tk = min(max(0, cached_tk), p_tk) if p_tk else 0
         clean_reason = html.escape(str(err_msg or "未知错误").strip()[:600])
         parts_det.append(f"<b>失败原因（HTTP {err_code} · 总耗时 {total_wall:.2f}s）</b>：{clean_reason}")
 
@@ -604,6 +660,7 @@ class CallTraceTracker:
         )
         call_recorder.record(
             {
+                **self.output_diagnostics(),
                 "time": t_short,
                 "full_time": t_full,
                 "group": "err",
@@ -611,7 +668,7 @@ class CallTraceTracker:
                 "retries": self.retries,
                 "code": int(err_code or 500),
                 "finish_reason": "error",
-                "raw_finish_reason": f"HTTP_{int(err_code or 500)}",
+                "raw_finish_reason": self.raw_finish_reason or f"HTTP_{int(err_code or 500)}",
                 "model": self.model_display,
                 "channel": ch,
                 "sandbox": self.sandbox,
@@ -632,12 +689,12 @@ class CallTraceTracker:
                 "body_time": 0.0,
                 "total_time": total_wall,
                 "is_cookie": (ch == "cookie"),
-                "has_usage": False,
-                "p_tk": 0,
-                "cached_tk": 0,
-                "cache_pct": 0.0,
-                "th_tk": 0,
-                "out_tk": 0,
+                "has_usage": bool(p_tk or th_tk or out_tk),
+                "p_tk": p_tk,
+                "cached_tk": cached_tk,
+                "cache_pct": round(cached_tk * 100 / p_tk, 1) if p_tk else 0.0,
+                "th_tk": th_tk,
+                "out_tk": out_tk,
                 "out_chars": 0,
                 "tps": None,
                 "tps_approx": False,
@@ -653,7 +710,11 @@ class CallTraceTracker:
         self.finalized = True
         total_wall = round(max(0.01, time.monotonic() - self.start_mono), 2)
         cred = self.last_cred_short or "—"
-        if by_console:
+        tag_stopped = bool(self.tag_stop_reason)
+        if tag_stopped:
+            cred_note = "按配置收尾"
+            msg = "已保留闭合标签。提前结束时可能没有最终用量。"
+        elif by_console:
             cred_note = "控制台手动中止"
             msg = f"<b>控制台手动中止（HTTP 499 · 已耗时 {total_wall:.2f}s）</b>：已从实况脉冲舱触发中止信号并安全回收上游连接。"
         elif partial_output:
@@ -666,21 +727,22 @@ class CallTraceTracker:
         t_short, t_full = self._build_time_strs()
         ch = "cookie" if (self.last_channel == "cookie" or cred == "Studio Cookie") else "express"
         self.finish_live(
-            status="cancelled",
-            finish_reason="CANCELLED",
+            status="ok" if tag_stopped else "cancelled",
+            finish_reason="STOP" if tag_stopped else "CANCELLED",
             total_sec=total_wall,
             note=cred_note,
         )
         call_recorder.record(
             {
+                **self.output_diagnostics(),
                 "time": t_short,
                 "full_time": t_full,
-                "group": "cancel",
-                "badge_type": "cancel",
+                "group": "ok" if tag_stopped else "cancel",
+                "badge_type": "tag_stop" if tag_stopped else "cancel",
                 "retries": self.retries,
-                "code": 499,
-                "finish_reason": "cancelled",
-                "raw_finish_reason": "CANCELLED",
+                "code": 200 if tag_stopped else 499,
+                "finish_reason": "stop" if tag_stopped else "cancelled",
+                "raw_finish_reason": "STOP" if tag_stopped else "CANCELLED",
                 "model": self.model_display,
                 "channel": ch,
                 "sandbox": self.sandbox,

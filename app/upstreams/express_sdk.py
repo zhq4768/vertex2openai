@@ -1,11 +1,13 @@
 from collections import OrderedDict
 from functools import partial
+import re
 from typing import Any, Optional, Tuple
 
 import google.genai
 from fastapi import Request
 from fastapi.responses import JSONResponse
 from google import genai
+from google.genai import types
 
 from models import OpenAIRequest
 from upstreams.base import BaseUpstream
@@ -21,6 +23,7 @@ from message_processing import (
     DEFAULT_IMAGE_PREFILL_NUDGE,
 )
 from http_options import get_http_options
+from express_resume import TAVERN_REPLY_TOOL, is_tavern_reply, is_tavern_request
 import model_capabilities as mc
 from runtime_state import app_state
 import config as app_config
@@ -42,8 +45,7 @@ def _normalize_model_name(model_name: str) -> tuple[str, bool]:
             is_grounded_search = True
             raw_name = raw_name[:-len("-search")]
             continue
-        import re as _re
-        m_th = _re.search(r"-think-(?:minimal|low|medium|high|xhigh|off|none)$", low)
+        m_th = re.search(r"-think-(?:minimal|low|medium|high|xhigh|off|none)$", low)
         if m_th:
             raw_name = raw_name[:m_th.start()]
             continue
@@ -223,7 +225,16 @@ class ExpressSDKUpstream(BaseUpstream):
         if _injected is not request_obj.messages:
             request_obj = request_obj.model_copy(update={"messages": _injected})
 
-        if disable_sandbox:
+        tavern_script = (
+            not disable_sandbox and bool(request_obj.stream) and not is_image_model
+            and (request_obj.n or 1) == 1
+            and not app_state.get_setting("fake_streaming", app_config.FAKE_STREAMING_ENABLED)
+            and supports_stream_fc_args(base_model_name)
+            and is_tavern_request(request_obj)
+        )
+        if tavern_script:
+            sandbox_spec = SyntheticSandboxSpec(enabled=False, bypass_reason="使用酒馆助手的 response_body")
+        elif disable_sandbox:
             sandbox_spec = SyntheticSandboxSpec(enabled=False, bypass_reason="工具解码异常自动剥壳降级")
         else:
             sandbox_spec = create_sandbox_spec(base_model_name, request_obj, _inj_settings)
@@ -244,16 +255,21 @@ class ExpressSDKUpstream(BaseUpstream):
                 request_obj = request_obj.model_copy(update={"messages": new_msgs})
                 if prefill_active:
                     print(_prefill_log(_prefill_mode, prefill_text))
-            if prefill_active and _inj_settings.get("prefill_suppress_thinking", True):
-                print("🧠 [预填充兼容] 已按模型压制原生思考（可在控制台关闭），让预设思维链接管。")
 
-        gen_config_dict = create_generation_config(request_obj)
+        mixed_tools_supported = (
+            not is_image_model
+            and re.match(r"gemini-[34](?:[.-]|$)", base_model_name.rsplit("/", 1)[-1], re.I) is not None
+            and "include_server_side_tool_invocations" in types.ToolConfig.model_fields
+        )
+        gen_config_dict = create_generation_config(request_obj, mix_gemini_tools=mixed_tools_supported)
         thinking_config = _build_thinking_config(
             base_model_name, request_obj, is_image_model,
             prefill_active=prefill_active,
         )
         if thinking_config:
             gen_config_dict["thinking_config"] = thinking_config
+            if prefill_active and not thinking_config["include_thoughts"]:
+                print("🧠 [预填充兼容] 已按当前思考配置压制原生思考。")
 
         _tools_disabled = isinstance(request_obj.tool_choice, str) and request_obj.tool_choice.lower() == "none"
         _has_custom_fc = any(
@@ -261,10 +277,10 @@ class ExpressSDKUpstream(BaseUpstream):
             for t in (gen_config_dict.get("tools") or [])
         )
         if is_grounded_search and not _tools_disabled:
-            if _has_custom_fc:
+            if _has_custom_fc and not mixed_tools_supported:
                 print(
                     f"ℹ️ [搜索增强] 模型 {base_model_name} 请求携带自定义函数工具，"
-                    "Vertex AI 不支持与 google_search 同请求混用，已优先保留自定义函数工具。"
+                    "当前模型或 SDK 未启用工具混用，已优先保留自定义函数工具。"
                 )
             else:
                 search_tool = {"google_search": {}}
@@ -277,16 +293,34 @@ class ExpressSDKUpstream(BaseUpstream):
 
         sandbox_spec.prefill_text = prefill_text or ""
         sandbox_spec.has_prefill = bool(prefill_active)
-        if sandbox_spec.enabled:
+        tavern_stream = tavern_script and is_tavern_reply(gen_config_dict)
+        if tavern_stream:
+            gen_config_dict["tool_config"]["function_calling_config"]["stream_function_call_arguments"] = True
+            print("🛡️ [抗截断] 酒馆助手 response_body 已启用 Express 真流式参数分片。")
+        elif sandbox_spec.enabled:
             _fake_on = bool(app_state.get_setting("fake_streaming", app_config.FAKE_STREAMING_ENABLED))
             _real_stream = bool(request_obj.stream and not _fake_on and not is_image_model)
             _use_stream_fc = bool(_real_stream and supports_stream_fc_args(base_model_name))
+            builtins = [tool for tool in gen_config_dict.get("tools", []) if not tool.get("function_declarations")]
             inject_express_gen_config(gen_config_dict, sandbox_spec, enable_stream_fc_args=_use_stream_fc)
+            if mixed_tools_supported:
+                gen_config_dict["tools"].extend(builtins)
             _mode_label = "真流式" if _real_stream else ("假流式·原生一元" if request_obj.stream else "非流式·原生一元")
             print(
                 f"🛡️ [抗截断] Express 通道已启用工具传输 | 工具={sandbox_spec.emit_tool_name} | 模式={_mode_label}"
                 + (" | 流式参数分片=已启用" if _use_stream_fc else "")
             )
+
+        tools = gen_config_dict.get("tools") or []
+        if (mixed_tools_supported and any(tool.get("function_declarations") for tool in tools)
+                and any(not tool.get("function_declarations") for tool in tools)):
+            tool_config = gen_config_dict.setdefault("tool_config", {})
+            tool_config["include_server_side_tool_invocations"] = True
+            calling = tool_config.setdefault("function_calling_config", {})
+            if (calling.get("mode") in (None, "AUTO") or tavern_stream or sandbox_spec.enabled):
+                calling["mode"] = "VALIDATED"
+                calling.pop("allowed_function_names", None)
+            print(f"🔎 [工具组合] {base_model_name} 同时下发函数与内置工具。")
 
         prompt_func = partial(
             create_gemini_prompt,
@@ -324,20 +358,24 @@ class ExpressSDKUpstream(BaseUpstream):
             "thinking_resolved": _resolved_tk_info,
             "is_image_model": is_image_model,
             "sandbox_spec": sandbox_spec,
-            "synthetic_tool_name": sandbox_spec.emit_tool_name if sandbox_spec.enabled else "",
+            "synthetic_tool_name": (TAVERN_REPLY_TOOL if tavern_stream else
+                                    sandbox_spec.emit_tool_name if sandbox_spec.enabled else ""),
         }, None
 
-    def build_key_call_spec(self, ctx: dict, key_record: dict) -> dict:
+    def build_key_call_spec(
+        self, ctx: dict, key_record: dict, *, timeout_minutes: int,
+    ) -> dict:
         """为当前选中的 Express Key 构建专属 Client 与绑定了其 Project ID 的模型路径。"""
         express_api_key = key_record["key"]
         base_model_name = ctx["base_model_name"]
         model_to_call = resolve_express_model_path(
             base_model_name, ctx["inj_settings"], key_project_id=key_record.get("project_id", "")
         )
-        client_to_use = create_express_genai_client(
-            api_key=express_api_key,
-            http_options=get_http_options(),
-        )
+        def make_client() -> Any:
+            http_options = get_http_options(timeout_ms=timeout_minutes * 60_000)
+            return create_express_genai_client(api_key=express_api_key, http_options=http_options)
+
+        client_to_use = make_client()
         _log_resolved_endpoint(client_to_use)
         if model_to_call != base_model_name:
             print(f"🌐 [上游端点] Key #{key_record.get('index', 0) + 1} 已钉定 location：{model_to_call}")
@@ -346,12 +384,7 @@ class ExpressSDKUpstream(BaseUpstream):
             "client": client_to_use,
             "model_to_call": model_to_call,
             "fallback_model": (base_model_name if model_to_call != base_model_name else None),
-            "fallback_client_factory": (
-                lambda: create_express_genai_client(
-                    api_key=express_api_key,
-                    http_options=get_http_options(),
-                )
-            ),
+            "fallback_client_factory": make_client,
         }
 
     async def chat_completions(self, request_obj: OpenAIRequest, fastapi_request: Request):

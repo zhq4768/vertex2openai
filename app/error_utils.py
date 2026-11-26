@@ -102,6 +102,15 @@ def _diagnose_express_error(code: int, msg: str, status_str: str = "") -> str:
     return f"上游调用异常（HTTP {code}）"
 
 
+_CONTINUATION_TOKEN_LOG_FIELD = re.compile(
+    r"""(["'](?:continuationToken|continuation_token)["']\s*:\s*)(?:"(?:[^"\\]|\\.)*"|b?'(?:[^'\\]|\\.)*')"""
+)
+
+
+def _redact_continuation_tokens(text: str) -> str:
+    return _CONTINUATION_TOKEN_LOG_FIELD.sub(r'\1"<redacted>"', text)
+
+
 def extract_upstream_error(e: Exception) -> tuple[int, str]:
     """从上游异常里精准提取 (HTTP 状态码, 含中文诊断与完整 details 的清晰错误说明)。"""
     code = getattr(e, "code", None) or getattr(e, "status_code", None)
@@ -125,23 +134,25 @@ def extract_upstream_error(e: Exception) -> tuple[int, str]:
                 err_inner = details_obj.get("error") if isinstance(details_obj.get("error"), dict) else details_obj
                 det_list = err_inner.get("details")
                 if det_list:
-                    extra_detail_str = f" | details={json.dumps(det_list, ensure_ascii=False)[:1200]}"
+                    extra_detail_str = f" | details={_redact_continuation_tokens(json.dumps(det_list, ensure_ascii=False))[:1200]}"
                 else:
                     d_str = json.dumps(details_obj, ensure_ascii=False)
                     if d_str and str(clean_msg) not in d_str:
-                        extra_detail_str = f" | 详情: {d_str[:1200]}"
+                        extra_detail_str = f" | 详情: {_redact_continuation_tokens(d_str)[:1200]}"
             elif isinstance(details_obj, list):
-                extra_detail_str = f" | details={json.dumps(details_obj, ensure_ascii=False)[:1200]}"
+                extra_detail_str = f" | details={_redact_continuation_tokens(json.dumps(details_obj, ensure_ascii=False))[:1200]}"
             else:
                 d_str = str(details_obj).strip()
                 if d_str and str(clean_msg) not in d_str:
-                    extra_detail_str = f" | 详情: {d_str[:1200]}"
+                    extra_detail_str = f" | 详情: {_redact_continuation_tokens(d_str)[:1200]}"
         except Exception:
             pass
 
     clean_msg = re.sub(
         r"([?&]key=)[^&\s'\"]+", r"\1***HIDDEN_API_KEY***", str(clean_msg).strip() + extra_detail_str
     )
+
+    clean_msg = _redact_continuation_tokens(clean_msg)
 
     if not isinstance(code, int) or not (400 <= code <= 599):
         low = f"{type(e).__name__} {status_str} {clean_msg}".lower()

@@ -10,6 +10,7 @@ import config as app_config
 from runtime_state import app_state
 
 DONE_FRAME = "data: [DONE]\n\n"
+KEEP_ALIVE_FRAME = ": keep-alive\n\n"
 
 
 def _setting(key: str) -> Any:
@@ -51,64 +52,44 @@ def compute_stream_id(headers: Any, api_key: str, fingerprint: str) -> Tuple[str
     return f"req-{digest}", "请求体指纹"
 
 
-def is_keepalive_frame(text: str) -> bool:
-    """判断是否为保活心跳帧（SSE 注释帧或假流式 keepalive 空数据帧）。"""
-    s = (text or "").lstrip()
-    if not s:
-        return True
-    if s.startswith(":"):
-        return True
-    if '"chatcmpl-keepalive"' in s or "'chatcmpl-keepalive'" in s:
-        return True
-    return False
+def _sse_data(frame: str) -> str:
+    return "\n".join(line[5:].lstrip(" ") for line in frame.splitlines()
+                     if line.startswith("data:"))
 
 
-def is_error_frame(text: str) -> bool:
-    """判断 SSE 帧是否为上游报错帧（用于避免把纯报错流当成成功缓存重放）。"""
-    s = (text or "").strip()
-    if not s.startswith("data:"):
-        return False
-    payload_str = s[len("data:"):].strip()
-    if not payload_str or payload_str == "[DONE]":
-        return False
+def _sse_payload(data: str) -> dict:
     try:
-        obj = json.loads(payload_str)
-    except Exception:
-        return False
-    if not isinstance(obj, dict):
-        return False
-    if "error" in obj and not obj.get("choices"):
-        return True
-    choices = obj.get("choices")
-    if isinstance(choices, list) and choices:
-        delta = (choices[0] or {}).get("delta") or {}
-        content = delta.get("content") or ""
-        if isinstance(content, str) and any(
-            tag in content for tag in ("[Studio 错误]", "[Studio API 错误]", "[Studio 权限错误]", "[Studio 提示] 上游")
+        value = json.loads(data)
+    except (ValueError, TypeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _stream_error(payload: dict) -> Optional[str]:
+    error = payload.get("error")
+    if error:
+        return str(error.get("message") or error) if isinstance(error, dict) else str(error)
+    for choice in payload.get("choices") or []:
+        if choice.get("finish_reason") == "error":
+            return "上游返回了错误结束状态。"
+        content = (choice.get("delta") or {}).get("content")
+        if isinstance(content, str) and content.lstrip().startswith(
+            ("[Studio 错误]", "[Studio API 错误]", "[Studio 权限错误]", "[Studio 提示] 错误")
         ):
-            return True
-    return False
+            return content.strip()
+    return None
 
 
 def is_real_output_frame(text: str) -> bool:
-    """判断 SSE 帧是否包含真正的模型产出（非空 content / reasoning_content / tool_calls，且非报错帧）。"""
-    s = (text or "").strip()
-    if not s.startswith("data:") or is_error_frame(text):
+    """识别已发送给客户端的正文、思考或工具分片。"""
+    payload = _sse_payload(_sse_data(text))
+    if payload.get("id") == "chatcmpl-keepalive" or _stream_error(payload):
         return False
-    payload_str = s[len("data:"):].strip()
-    if not payload_str or payload_str == "[DONE]":
-        return False
-    try:
-        obj = json.loads(payload_str)
-    except Exception:
-        return False
-    if not isinstance(obj, dict):
-        return False
-    for ch in (obj.get("choices") or []):
-        delta = (ch or {}).get("delta") or {}
-        if delta.get("content") or delta.get("reasoning_content") or delta.get("tool_calls"):
-            return True
-    return False
+    return any(
+        (choice.get("delta") or {}).get(key)
+        for choice in payload.get("choices") or []
+        for key in ("content", "reasoning_content", "tool_calls")
+    )
 
 
 def make_keepalive_sse(model: str) -> str:
@@ -142,14 +123,25 @@ class ResumableBuffer:
         self.delivered_at: Optional[float] = None
         self.has_model_output = False
         self.saw_midstream_error = False
+        self.content_chars = 0
+        self.reasoning_chars = 0
+        self.tool_call_chunks = 0
+        self.finish_reasons: set[str] = set()
         self.byte_size: int = 0
         self.readers = 0
         self.last_reader_left_at: Optional[float] = None
         self._cond = asyncio.Condition()
 
-    async def append(self, frame: str, is_model_output: bool = False) -> int:
+    async def append(self, frame: str, payload: Optional[dict] = None) -> int:
         async with self._cond:
-            if is_model_output:
+            for choice in (payload or {}).get("choices") or []:
+                if choice.get("finish_reason"):
+                    self.finish_reasons.add(choice["finish_reason"])
+                delta = choice.get("delta") or {}
+                self.content_chars += len(delta.get("content") or "")
+                self.reasoning_chars += len(delta.get("reasoning_content") or "")
+                self.tool_call_chunks += bool(delta.get("tool_calls"))
+            if self.content_chars or self.reasoning_chars or self.tool_call_chunks:
                 self.has_model_output = True
             self.events.append(frame)
             self.byte_size += len(frame.encode("utf-8", errors="ignore"))
@@ -252,6 +244,9 @@ class ResumableBuffer:
             "fully_delivered": self.fully_delivered,
             "has_model_output": self.has_model_output,
             "saw_midstream_error": self.saw_midstream_error,
+            "content_chars": self.content_chars,
+            "reasoning_chars": self.reasoning_chars,
+            "tool_call_chunks": self.tool_call_chunks,
             "readers": self.readers,
             "created_at": self.created_at,
             "finished_at": self.finished_at,
@@ -299,8 +294,10 @@ class ResumableStore:
         if task and not task.done() and task is not asyncio.current_task():
             task.cancel()
 
-    async def drop(self, stream_id: str) -> bool:
+    async def drop(self, stream_id: str, *, expected: Optional[ResumableBuffer] = None) -> bool:
         async with self._lock:
+            if expected is not None and self._buffers.get(stream_id) is not expected:
+                return False
             self._cancel_pump_locked(stream_id)
             return self._buffers.pop(stream_id, None) is not None
 
@@ -350,6 +347,10 @@ class ResumableStore:
 
     async def sweep(self) -> int:
         ttl = ttl_seconds()
+        active_minutes = app_state.get_generation_timing("resumable_active_timeout_minutes")
+        active_timeout = active_minutes * 60 if active_minutes else max(ttl * 4, 1800)
+        delivered_ttl = min(ttl, app_state.get_generation_timing("resumable_delivered_ttl_seconds"))
+        early_error_ttl = min(ttl, app_state.get_generation_timing("resumable_early_error_ttl_seconds"))
         now = time.time()
         removed = 0
         async with self._lock:
@@ -357,12 +358,11 @@ class ResumableStore:
                 if buf.readers > 0:
                     continue
                 ref = buf.finished_at or buf.last_access
-                if buf.status == "error" and (now - ref) > 5.0:
+                if buf.status == "error" and not buf.saw_midstream_error and (now - ref) > early_error_ttl:
                     self._cancel_pump_locked(sid)
                     self._buffers.pop(sid, None)
                     removed += 1
-                elif buf.done and buf.fully_delivered and (now - (buf.delivered_at or ref)) > min(ttl, 60.0):
-                    # 客户端已完整收完 [DONE] 的缓冲无需傻留 30 分钟，60 秒后自动释放内存
+                elif buf.done and buf.fully_delivered and (now - (buf.delivered_at or ref)) > delivered_ttl:
                     self._cancel_pump_locked(sid)
                     self._buffers.pop(sid, None)
                     removed += 1
@@ -370,7 +370,7 @@ class ResumableStore:
                     self._cancel_pump_locked(sid)
                     self._buffers.pop(sid, None)
                     removed += 1
-                elif not buf.done and (now - buf.created_at) > max(ttl * 4, 2400):
+                elif not buf.done and (now - buf.created_at) > active_timeout:
                     self._cancel_pump_locked(sid)
                     self._buffers.pop(sid, None)
                     removed += 1
@@ -402,12 +402,7 @@ class DetachedRequest:
 
     async def is_disconnected(self) -> bool:
         if self._buf is not None:
-            if self._buf.status != "running":
-                return True
-            if self._buf.has_model_output:
-                return False
-            if self._buf.readers > 0:
-                return False
+            return self._buf.done
         try:
             return await self._request.is_disconnected()
         except Exception:
@@ -430,49 +425,51 @@ def frame_with_id(seq: int, frame: str) -> str:
 
 
 async def pump_stream(buf: ResumableBuffer, body_iterator: AsyncIterator[Any]) -> None:
-    saw_error = False
-    try:
-        async for chunk in body_iterator:
-            text = _as_text(chunk)
-            if not text or is_keepalive_frame(text):
-                continue
-            err_frame = is_error_frame(text)
-            if err_frame:
-                saw_error = True
-                buf.saw_midstream_error = True
-            is_real_output = is_real_output_frame(text)
-            await buf.append(frame_with_id(buf.next_seq, text), is_model_output=is_real_output)
+    error_message = None
+    saw_done = False
 
-        if not buf.events or not buf.events[-1].strip().endswith("[DONE]"):
-            await buf.append(frame_with_id(buf.next_seq, DONE_FRAME), is_model_output=False)
-
-        if saw_error and not buf.has_model_output:
-            await buf.finish("error", error="上游返回错误响应，未产出有效内容。")
-            await resumable_store.drop(buf.id)
-            print(f"⚠️ [续传缓冲] {buf.id} 上游返回错误且无有效内容，已清除该缓冲以便下次重试重新请求。")
-        elif saw_error:
-            # 半截断流报错：保留缓冲供携带 Last-Event-ID 的断线重连拉完剩余帧，但标记 saw_midstream_error 以便酒馆全新重Roll时重新请求上游
-            await buf.finish("done", error="流式传输中途发生中断或错误。")
-            print(f"⚠️ [续传缓冲] {buf.id} 流中途发生错误（已保留已产出的 {len(buf.events)} 帧供续传，全新重试将自动重请求上游）。")
-        else:
-            await buf.finish("done")
-            print(f"📦 [续传缓冲] {buf.id} 上游已读完，共 {len(buf.events)} 个事件（{buf.byte_size / 1024:.1f} KB）已落缓冲。")
-    except asyncio.CancelledError:
-        await buf.finish("error", error="上游读取任务已取消。")
-        async with resumable_store._lock:
-            if resumable_store._buffers.get(buf.id) is buf:
-                resumable_store._buffers.pop(buf.id, None)
-        raise
-    except Exception as e:
-        msg = f"{type(e).__name__} - {e}"
-        buf.saw_midstream_error = True
-        print(f"❌ [续传缓冲] {buf.id} 上游读取失败：{msg}")
-        err = {"error": {"message": str(e)[:1024], "type": "upstream_error", "code": 500}}
+    async def append_error(message: str, code: str) -> None:
+        err = {"error": {"message": message[:2000], "type": "upstream_error", "code": code}}
         await buf.append(frame_with_id(buf.next_seq, f"data: {json.dumps(err, ensure_ascii=False)}\n\n"))
+
+    try:
+        try:
+            async for chunk in body_iterator:
+                text = _as_text(chunk)
+                data = _sse_data(text).strip()
+                if data == "[DONE]":
+                    saw_done = True
+                if saw_done or not data:
+                    continue
+                payload = _sse_payload(data)
+                if payload.get("id") == "chatcmpl-keepalive":
+                    continue
+                frame_error = _stream_error(payload)
+                error_message = error_message or frame_error
+                await buf.append(frame_with_id(buf.next_seq, text), payload=None if frame_error else payload)
+
+            if not saw_done and error_message is None:
+                error_message = "上游流在结束标记前关闭，回复可能不完整。"
+                await append_error(error_message, "incomplete_stream")
+            if error_message is None and not buf.content_chars and not buf.tool_call_chunks:
+                error_message = (
+                    "上游只返回了思考内容，没有回复正文。"
+                    if buf.reasoning_chars else "上游未返回回复正文或工具调用。"
+                )
+                if "length" in buf.finish_reasons:
+                    error_message += "结束原因为 length：生成正文前已达到输出上限，请检查思考强度和输出预算。"
+                await append_error(error_message, "empty_response")
+        except asyncio.CancelledError:
+            await buf.finish("error", error="上游读取任务已取消。")
+            raise
+        except Exception as exc:
+            error_message = f"{type(exc).__name__} - {exc}"
+            await append_error(error_message, "upstream_error")
+        buf.saw_midstream_error = bool(error_message and buf.has_model_output)
         await buf.append(frame_with_id(buf.next_seq, DONE_FRAME))
-        await buf.finish("error", error=msg)
-        if not buf.has_model_output:
-            await resumable_store.drop(buf.id)
+        await buf.finish("error" if error_message else "done", error=error_message)
+        if error_message and not buf.has_model_output:
+            await resumable_store.drop(buf.id, expected=buf)
     finally:
         aclose = getattr(body_iterator, "aclose", None)
         if aclose:
@@ -482,15 +479,15 @@ async def pump_stream(buf: ResumableBuffer, body_iterator: AsyncIterator[Any]) -
                 pass
 
 
-async def _cancel_if_abandoned(buf: ResumableBuffer, grace_seconds: float = 1.5) -> None:
+async def _cancel_if_abandoned(buf: ResumableBuffer, disconnected_at: float) -> None:
     try:
-        await asyncio.sleep(grace_seconds)
-        if buf.readers <= 0 and not buf.done and not buf.has_model_output:
-            async with resumable_store._lock:
-                if resumable_store._buffers.get(buf.id) is buf:
-                    print(f"🛑 [客户端取消] {buf.id} 前端已断开且尚未产出内容，立即终止后台上游请求与重试。")
-                    resumable_store._cancel_pump_locked(buf.id)
-                    resumable_store._buffers.pop(buf.id, None)
+        await asyncio.sleep(app_state.get_generation_timing("resumable_disconnect_grace_seconds"))
+        async with resumable_store._lock:
+            if (resumable_store._buffers.get(buf.id) is buf and buf.last_reader_left_at == disconnected_at
+                    and buf.readers == 0 and not buf.done and not buf.has_model_output):
+                print(f"🛑 [客户端取消] {buf.id} 前端已断开且尚未产出内容，终止后台上游请求与重试。")
+                resumable_store._cancel_pump_locked(buf.id)
+                resumable_store._buffers.pop(buf.id, None)
     except asyncio.CancelledError:
         pass
     except Exception:
@@ -501,6 +498,8 @@ async def sse_from_buffer(
     buf: ResumableBuffer,
     start_seq: int = 0,
     fastapi_request: Optional[Any] = None,
+    *,
+    heartbeat_interval: Optional[float] = None,
 ) -> AsyncIterator[str]:
     if start_seq > 0:
         print(f"↩️ [续传] {buf.id} 从事件 #{start_seq} 续传（缓冲区已有 {buf.next_seq} 个事件）。")
@@ -508,18 +507,21 @@ async def sse_from_buffer(
     i = max(0, start_seq)
     buf.readers += 1
     try:
+        yield KEEP_ALIVE_FRAME
         while True:
             fake_on = bool(_setting("fake_streaming"))
             try:
                 raw_interval = float(_setting("fake_streaming_interval") or 1.0)
             except (TypeError, ValueError):
                 raw_interval = 1.0
-            hb_interval = max(0.5, raw_interval) if fake_on else 3.0
+            hb_interval = heartbeat_interval if heartbeat_interval is not None else (
+                max(0.5, raw_interval) if fake_on else 3.0
+            )
 
             frame = await buf.wait_next(i, timeout=hb_interval)
             if frame is not None:
                 yield frame
-                if frame.strip().endswith("[DONE]") and buf.status != "error":
+                if _sse_data(frame).strip() == "[DONE]":
                     delivered_done = True
                 i += 1
                 continue
@@ -537,13 +539,13 @@ async def sse_from_buffer(
             if fake_on:
                 yield make_keepalive_sse(buf.model)
             else:
-                yield ": keep-alive\n\n"
+                yield KEEP_ALIVE_FRAME
     finally:
         buf.readers = max(0, buf.readers - 1)
         if buf.readers == 0:
             buf.last_reader_left_at = time.time()
             if not buf.done and not buf.has_model_output:
-                asyncio.create_task(_cancel_if_abandoned(buf, grace_seconds=1.5))
+                asyncio.create_task(_cancel_if_abandoned(buf, buf.last_reader_left_at))
 
-    if delivered_done:
+    if delivered_done and buf.status == "done":
         buf.mark_delivered()

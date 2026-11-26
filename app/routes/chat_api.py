@@ -9,7 +9,8 @@ import json
 from runtime_state import app_state
 from upstreams.express_sdk import ExpressSDKUpstream
 from upstreams.cookie_proxy import CookieProxyUpstream
-from api_helpers import extract_upstream_error, create_openai_error_response
+from api_helpers import extract_upstream_error, create_openai_error_response, requested_output_budget
+from model_capabilities import express_unary_long_decode_budget
 
 from resumable import (
     resumable_store,
@@ -59,7 +60,7 @@ def _resume_start_seq(fastapi_request: Request) -> int:
 
 
 def _resume_headers(stream_id: str, replay: bool = False) -> dict:
-    headers = {"X-Resume-Id": stream_id, "Cache-Control": "no-store"}
+    headers = {"X-Resume-Id": stream_id, "Cache-Control": "no-store", "X-Accel-Buffering": "no"}
     if replay:
         headers["X-Resumable-Replay"] = "1"
     return headers
@@ -88,25 +89,24 @@ async def _abort_placeholder(buf, stream_id: str, message: str, code: int = 500)
     await buf.append(frame_with_id(buf.next_seq, f"data: {json.dumps(err, ensure_ascii=False)}\n\n"))
     await buf.append(frame_with_id(buf.next_seq, DONE_FRAME))
     await buf.finish("error", error=message)
-    await resumable_store.drop(stream_id)
+    await resumable_store.drop(stream_id, expected=buf)
 
 
 async def _resumable_stream(fastapi_request: Request, request_obj: OpenAIRequest, api_key: str):
     stream_id, id_src = compute_stream_id(
         fastapi_request.headers, api_key or "", _request_fingerprint(request_obj))
     start = _resume_start_seq(fastapi_request)
-    has_explicit_resume_cursor = (start > 0)
+    has_explicit_resume_cursor = start > 0 or fastapi_request.query_params.get("resume_from") == "0"
 
     buf, is_new = await resumable_store.create_if_absent(
         stream_id, model=request_obj.model, kind="stream")
     if not is_new and (
         buf.kind != "stream"
-        or buf.fully_delivered
-        or buf.status == "error"
-        or (buf.done and not buf.has_model_output)
-        or (buf.done and buf.saw_midstream_error and not has_explicit_resume_cursor)
+        or (buf.done and not has_explicit_resume_cursor and (
+            buf.fully_delivered or buf.status == "error" or not buf.has_model_output
+        ))
     ):
-        await resumable_store.drop(stream_id)
+        await resumable_store.drop(stream_id, expected=buf)
         buf, is_new = await resumable_store.create_if_absent(
             stream_id, model=request_obj.model, kind="stream")
     if not is_new:
@@ -145,6 +145,17 @@ async def _resumable_stream(fastapi_request: Request, request_obj: OpenAIRequest
     )
 
 
+def _json_wait_seconds(request_obj: OpenAIRequest) -> int:
+    ordinary_wait = int(app_state.get_generation_timing("unary_buffer_wait_minutes")) * 60
+    if app_state.is_web_proxy_enabled() and not app_state.get_setting("cross_channel_fallback", True):
+        return ordinary_wait
+    settings = app_state.get_effective_settings(request_obj.model)
+    budget, _ = requested_output_budget(request_obj, settings)
+    if express_unary_long_decode_budget(request_obj.model, budget, settings) is None:
+        return ordinary_wait
+    return int(app_state.get_generation_timing("express_unary_wait_minutes")) * 60
+
+
 async def _resumable_json(fastapi_request: Request, request_obj: OpenAIRequest, api_key: str):
     stream_id, id_src = compute_stream_id(
         fastapi_request.headers, api_key or "", _request_fingerprint(request_obj))
@@ -161,8 +172,10 @@ async def _resumable_json(fastapi_request: Request, request_obj: OpenAIRequest, 
         buf, is_new = await resumable_store.create_if_absent(
             stream_id, model=request_obj.model, kind="json")
 
+    wait_seconds = _json_wait_seconds(request_obj)
+
     async def _wait_buffer_with_disconnect(target_buf) -> bool:
-        deadline = asyncio.get_running_loop().time() + 1800.0
+        deadline = asyncio.get_running_loop().time() + wait_seconds
         target_buf.readers += 1
         try:
             while not target_buf.done:
@@ -319,6 +332,9 @@ async def resumable_poll(stream_id: str, fastapi_request: Request,
         "kind": buf.kind,
         "status": buf.status,
         "error": buf.error,
+        "content_chars": buf.content_chars,
+        "reasoning_chars": buf.reasoning_chars,
+        "tool_call_chunks": buf.tool_call_chunks,
         "events": [{"seq": start + i, "data": frame} for i, frame in enumerate(events)],
         "next": end,
         "done": done,

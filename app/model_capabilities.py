@@ -285,14 +285,16 @@ def resolve_thinking(model_name: str, request: Any, settings: Dict[str, Any],
         mode = "request"
 
     inline_lv = _inline_model_think_suffix(model_name)
+    explicit_effort = _effort(request) or inline_lv
     suppress = bool(
         mode == "off"
         or inline_lv == "off"
-        or (prefill_active and settings.get("prefill_suppress_thinking", True) and mode != "console")
+        or (mode == "request" and prefill_active
+            and settings.get("prefill_suppress_thinking", True) and explicit_effort is None)
     )
-    ignore_client = bool(suppress or mode == "console")
+    ignore_client = suppress or mode == "console"
 
-    req_effort = None if ignore_client else (_effort(request) or inline_lv)
+    req_effort = None if ignore_client else explicit_effort
     include_thoughts = not suppress
 
     levels = prof["thinking_levels"]
@@ -414,13 +416,30 @@ def validate_aspect_ratio(model_name: str, ar: Optional[str]) -> Optional[str]:
     return norm if norm in prof["image_aspect_ratios"] else None
 
 
+def express_unary_long_decode_budget(
+    model_name: str, requested_tokens: Any, settings: Dict[str, Any],
+) -> Optional[int]:
+    """返回显式启用的 Express 一元跨段预算，否则继续使用原有单段规则。"""
+    if settings.get("express_unary_long_decode") is not True:
+        return None
+    profile = get_profile(model_name)
+    segment_limit = profile.get("max_nonstream_output_tokens")
+    if profile["family"] != "g4" or not segment_limit:
+        return None
+    try:
+        budget = min(1_048_576, int(requested_tokens))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return budget if budget > segment_limit else None
+
+
 def clamp_max_output_tokens(
     model_name: str,
     max_tokens: Any,
     is_real_stream: bool,
 ) -> Optional[int]:
     """按模型家族与真实传输模式安全夹紧 max_output_tokens：
-    - 真流式（streamGenerateContent）：保持原值（Gemini 4 全系流式支持 64K，SDK >= 2.30.0 超 64K 自动 Long Decode）；
+    - 真流式（streamGenerateContent）：保持原值，由 Google 和 SDK 处理跨段输出；
     - 非流式与假流式（底层调用一元 generateContent）：
         • gemini-4-neon / gemini-4-hydrogen（及 vertexModels.json 中配置为 64K 一元的机型）最高 65536 (64K)；
         • gemini-4-argon / gemini-4-carbon 等其他 4.x 最高 32768 (32K)，防止酒馆拉满 64K 触发上游 400 或未闭合截断。
@@ -459,3 +478,11 @@ def capabilities_summary(model_name: str, settings: Optional[Dict[str, Any]] = N
         "supports_search": prof["supports_search"],
         "max_nonstream_output_tokens": prof.get("max_nonstream_output_tokens"),
     }
+
+
+def requested_output_budget(request, settings: dict) -> tuple[Any, str]:
+    if request.max_tokens is not None:
+        return request.max_tokens, "max_tokens"
+    if request.max_completion_tokens is not None:
+        return request.max_completion_tokens, "max_completion_tokens"
+    return settings.get("default_max_tokens"), "控制台默认"

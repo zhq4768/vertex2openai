@@ -23,21 +23,25 @@
     "thinking_g3_level", "native_thinking_mode", "synthetic_sandbox_enabled",
     "prefill_mode", "prefill_suppress_thinking",
     "inject_system_instruction", "inject_prefill", "prefill_instruction",
-    "image_size", "image_aspect_ratio", "image_system_instruction", "inject_prefill_for_image"
+    "image_size", "image_aspect_ratio", "image_system_instruction", "inject_prefill_for_image",
+    "default_temperature", "default_top_p", "default_max_tokens", "sampling_policy",
+    "express_unary_long_decode", "prefill_cot_guard", "tag_stop_name", "tag_stop_count", "tag_stop_exempt"
   ];
 
+  const GENERATION_TIMING_KEYS = Array.from(document.querySelectorAll("[data-generation-timing]"), el => el.id);
   const GLOBAL_KEYS = [
     "express_location", "retry_max", "retry_backoff_seconds", "cross_channel_fallback",
     "img_compress_enabled", "img_compress_max_dim", "img_compress_max_mb", "img_compress_quality",
     "fake_streaming", "fake_streaming_interval",
     "resumable_enabled", "resumable_ttl_seconds", "resumable_max_streams",
-    "roundrobin", "safety_score", "debug_outbound"
+    "roundrobin", "safety_score", "debug_outbound", ...GENERATION_TIMING_KEYS
   ];
 
   const GLOBAL_NUM_KEYS = new Set([
     "retry_max", "retry_backoff_seconds",
     "img_compress_max_dim", "img_compress_max_mb", "img_compress_quality",
-    "fake_streaming_interval", "resumable_ttl_seconds", "resumable_max_streams"
+    "fake_streaming_interval", "resumable_ttl_seconds", "resumable_max_streams", ...GENERATION_TIMING_KEYS,
+    "default_temperature", "default_top_p", "default_max_tokens", "tag_stop_count"
   ]);
 
   /* ── Shared Utilities ── */
@@ -1125,7 +1129,6 @@
     PER_MODEL_KEYS.forEach((k) => {
       if (k !== "image_aspect_ratio") setElVal(k, saved[k]);
     });
-    setElVal("prefill_cot_guard", true);
 
     const hasOv = !isGlobal && Boolean(OVERRIDES[scope] && Object.keys(OVERRIDES[scope]).length > 0);
     $("scopeSelect").value = scope;
@@ -1278,16 +1281,20 @@
       thinking_g3_level: getElVal("thinking_g3_level"),
       image_size: getElVal("image_size"),
       image_aspect_ratio: getElVal("image_aspect_ratio"),
-      default_temperature: null,
-      default_top_p: null,
-      default_max_tokens: null,
-      sampling_policy: "auto",
+      default_temperature: numOr("default_temperature", null),
+      default_top_p: numOr("default_top_p", null),
+      default_max_tokens: numOr("default_max_tokens", null),
+      sampling_policy: getElVal("sampling_policy"),
+      express_unary_long_decode: Boolean(getElVal("express_unary_long_decode")),
+      tag_stop_name: getElVal("tag_stop_name").trim(),
+      tag_stop_count: numOr("tag_stop_count", 1),
+      tag_stop_exempt: getElVal("tag_stop_exempt").trim(),
       inject_system_instruction: getElVal("inject_system_instruction"),
       inject_prefill: getElVal("inject_prefill"),
       prefill_instruction: getElVal("prefill_instruction"),
       image_system_instruction: Boolean(getElVal("image_system_instruction")),
       inject_prefill_for_image: Boolean(getElVal("inject_prefill_for_image")),
-      prefill_cot_guard: true,
+      prefill_cot_guard: Boolean(getElVal("prefill_cot_guard")),
       prefill_mode: getElVal("prefill_mode"),
       prefill_suppress_thinking: Boolean(getElVal("prefill_suppress_thinking")),
       synthetic_sandbox_enabled: Boolean(getElVal("synthetic_sandbox_enabled"))
@@ -1311,7 +1318,8 @@
       resumable_max_streams: numOr("resumable_max_streams", 200),
       roundrobin: Boolean(getElVal("roundrobin")),
       safety_score: Boolean(getElVal("safety_score")),
-      debug_outbound: Boolean(getElVal("debug_outbound"))
+      debug_outbound: Boolean(getElVal("debug_outbound")),
+      ...Object.fromEntries(GENERATION_TIMING_KEYS.map(k => [k, $(k).valueAsNumber]))
     };
   }
 
@@ -1321,6 +1329,17 @@
     const infraPatch = collectGlobalInfraPatch();
     const mDirty = countModelDirty();
     const gDirty = countGlobalDirty();
+    if (mode === "global" || (mode === "all" && (gDirty > 0 || (currentScope === "__global__" && mDirty === 0)))) {
+      for (const k of GENERATION_TIMING_KEYS) {
+        const input = $(k);
+        if (!input.validity.valid) {
+          const group = input.closest("details");
+          if (group) group.open = true;
+          input.reportValidity();
+          return false;
+        }
+      }
+    }
     try {
       if (mode === "global") {
         const r = await apiFetch("/api/settings", {
@@ -2079,6 +2098,25 @@
     return `<span class="pill danger">失败 (${Number(r.code || 500)})${rt > 0 ? ` · 重试×${rt}` : ""}</span>`;
   }
 
+  function renderContinuationDetails(r) {
+    if (!r.upstream_started) return "";
+    const budget = n => n == null ? "由上游决定" : `${fmtNum(n)} tokens`;
+    const rows = [`输出预算：请求 ${budget(r.requested_max_tokens)} · 实际请求 ${budget(r.sent_max_tokens)}`];
+    if (r.unary_long_decode) rows.push("Long Decode：SDK 自动续接一元响应");
+    else if (r.saw_continuation_token) rows.push("Long Decode：收到上游检查点");
+    if (r.tag_stop_reason) rows.push("标签截停：" + escHtml(r.tag_stop_reason));
+    if (r.synthetic_halt_reason) rows.push("抗截断提前收口：" + escHtml(r.synthetic_halt_reason));
+    const segments = Array.isArray(r.text_segment_usage) ? r.text_segment_usage : [];
+    if (r.text_continuation_segments > 0 || segments.some(s => s.usage_status !== "reported")) {
+      for (const s of segments) {
+        const usage = s.usage_status === "missing" ? "上游未回传用量" :
+          `输入 ${fmtNum(s.prompt_tokens)} · 思考 ${fmtNum(s.thoughts_tokens)} · 正文 ${fmtNum(s.output_tokens)} · 总计 ${fmtNum(s.total_tokens)}${s.usage_status === "partial" ? "（部分回传）" : ""}`;
+        rows.push(`第 ${fmtNum(s.segment)} 段 · ${budget(s.max_output_tokens)} · ${escHtml(s.finish_reason || "无结束状态")} · ${usage}`);
+      }
+    }
+    return `<div class="record-detail-text">${rows.map(row => `<div>${row}</div>`).join("")}</div>`;
+  }
+
   function renderCallRecords() {
     const box = $("recordList");
     const list = CALL_RECORDS.filter((r) => recFilter === "all" || r.group === recFilter);
@@ -2136,6 +2174,7 @@
               ${r.has_usage ? `<span style="margin-left:auto;">入 ${fmtNum(pTk)}${cachedTk > 0 ? ` (缓 ${fmtNum(cachedTk)})` : ""} · 思 ${fmtNum(thTk)} · 正 ${fmtNum(outTk)}</span>` : ""}
             </div>
           </div>
+          ${renderContinuationDetails(r)}
           ${r.detail ? `<div class="record-detail-text">${r.detail}</div>` : ""}
         </div>
       ` : "";
