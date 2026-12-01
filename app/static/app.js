@@ -514,12 +514,16 @@
       const s1Txt = it.think_sec != null
         ? `${(!isFin && ph === "thinking") ? "推理中" : "完成"} ${Number(it.think_sec).toFixed(1)}s`
         : (isFin || ph === "streaming" ? "无显式思考" : "等待中");
+      const bodyIdle = Number(it.body_idle_sec || 0);
+      const bodyStatus = !isFin && bodyIdle >= 10
+        ? ` · 距上次出字 ${Math.floor(bodyIdle)} 秒`
+        : (it.tps_est ? ` · ≈${it.tps_est} tok/s` : "");
       const s2Txt = it.chars > 0
-        ? `${fmtNum(it.chars)} 字${it.tps_est ? ` · ≈${it.tps_est} tok/s` : ""}`
+        ? `${fmtNum(it.chars)} 字${bodyStatus}`
         : (isFin ? (st === "error" ? "未产出正文" : "已结束") : (it.is_stream ? "等待正文首字" : "整包生成中"));
 
       let s3Title = "4. 通道守护";
-      let s3Txt = it.sandbox_active ? "compose_reply 尾窗守护" : "原生直出";
+      let s3Txt = it.sandbox_active ? "正文工具流式守护" : "原生直出";
       if (isFin) {
         s3Title = "4. 完成状态";
         const frTxt = escHtml(it.finish_reason || (st === "ok" ? "STOP" : st.toUpperCase()));
@@ -1237,6 +1241,7 @@
 
   function applyGlobalToForm() {
     GLOBAL_KEYS.forEach((k) => setElVal(k, GLOBAL_SETTINGS[k]));
+    GENERATION_TIMING_KEYS.forEach((k) => { $(k).disabled = !(k in GLOBAL_SETTINGS); });
   }
 
   function countModelDirty() {
@@ -1259,6 +1264,7 @@
     if (!Object.keys(GLOBAL_SETTINGS).length) return 0;
     let diff = 0;
     GLOBAL_KEYS.forEach((k) => {
+      if (GENERATION_TIMING_KEYS.includes(k) && $(k).disabled) return;
       if (normVal(k, GLOBAL_SETTINGS[k]) !== normVal(k, getElVal(k))) diff++;
     });
     return diff;
@@ -1362,7 +1368,7 @@
       roundrobin: Boolean(getElVal("roundrobin")),
       safety_score: Boolean(getElVal("safety_score")),
       debug_outbound: Boolean(getElVal("debug_outbound")),
-      ...Object.fromEntries(GENERATION_TIMING_KEYS.map(k => [k, $(k).valueAsNumber]))
+      ...Object.fromEntries(GENERATION_TIMING_KEYS.filter(k => !$(k).disabled).map(k => [k, $(k).valueAsNumber]))
     };
   }
 
@@ -1375,7 +1381,7 @@
     if (mode === "global" || (mode === "all" && (gDirty > 0 || (currentScope === "__global__" && mDirty === 0)))) {
       for (const k of GENERATION_TIMING_KEYS) {
         const input = $(k);
-        if (!input.validity.valid) {
+        if (!input.disabled && !input.validity.valid) {
           const group = input.closest("details");
           if (group) group.open = true;
           input.reportValidity();

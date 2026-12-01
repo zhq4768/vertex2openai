@@ -503,6 +503,8 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
 
                 async def generate():
                     for item in items:
+                        if callable(item):
+                            item = await item()
                         if isinstance(item, Exception):
                             raise item
                         yield item
@@ -916,6 +918,82 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(output.count("data: [DONE]"), 1)
                 self.assertEqual(recorder.get_payload()["records"][0]["text_segment_usage"][0]["finish_reason"], "HTTP 503")
 
+    async def test_stalled_express_stream_uses_safe_checkpoint_or_continues_delivered_body(self):
+        from google.genai import types
+        from logger import CallRecorder
+
+        first = "The first reply already reached the reader."
+        later = " Another sentence arrived after the checkpoint."
+        ending = " The door closed."
+        token = b"fixture-checkpoint"
+        stopped = False
+
+        async def metadata_only():
+            await asyncio.sleep(0.28)
+            return types.GenerateContentResponse(usage_metadata=types.GenerateContentResponseUsageMetadata(
+                traffic_type="ON_DEMAND",
+            ))
+
+        async def stall():
+            nonlocal stopped
+            try:
+                await asyncio.sleep(2)
+                return self.sdk_chunk("unexpected", "STOP")
+            finally:
+                stopped = True
+
+        done = types.GenerateContentResponse(candidates=[types.Candidate(index=0, finish_reason="STOP")])
+        for progress_after_checkpoint in (False, True):
+            with self.subTest(progress_after_checkpoint=progress_after_checkpoint):
+                stopped = False
+                recorder, outbound = CallRecorder(), []
+                prefix = [self.tavern_fragment(first, token)]
+                if progress_after_checkpoint:
+                    prefix.append(self.tavern_fragment(later))
+                calls, output = await self.run_stream(
+                    [prefix + [metadata_only, metadata_only, stall], [self.tavern_fragment(ending), done]],
+                    output_limit=200000, request_fields=self.tavern_fields(), timings={"express_stream_idle_seconds": 1},
+                    outbound=outbound, record_sink=recorder, expect_client_builds=1,
+                )
+                self.assertTrue(stopped)
+                self.assertEqual(calls, 2)
+                first_body = first + later if progress_after_checkpoint else first
+                choices = [choice for line in output.splitlines() if line.startswith("data: {")
+                           for choice in json.loads(line[6:]).get("choices", [])]
+                self.assertEqual("".join(choice["delta"].get("content") or "" for choice in choices), first_body + ending)
+                self.assertEqual(output.count("data: [DONE]"), 1)
+                if progress_after_checkpoint:
+                    self.assertNotIn("continuation_token", outbound[1]["config"])
+                    self.assertEqual(outbound[1]["contents"][-2].parts[0].text, first_body)
+                    self.assertEqual(recorder.get_payload()["records"][0]["text_segment_usage"][0]["finish_reason"],
+                                     "上游输出停滞")
+                else:
+                    self.assertEqual(outbound[1]["config"]["continuation_token"], token)
+                    self.assertEqual(outbound[1]["contents"], outbound[0]["contents"])
+
+    async def test_express_idle_watchdog_waits_for_first_body_and_renews_on_progress(self):
+        from google.genai import types
+
+        async def first():
+            await asyncio.sleep(1.1)
+            return self.tavern_fragment("First. ")
+
+        async def middle():
+            await asyncio.sleep(0.6)
+            return self.tavern_fragment("Middle. ")
+
+        async def final():
+            await asyncio.sleep(0.6)
+            return self.tavern_fragment("Last.")
+
+        stop = types.GenerateContentResponse(candidates=[types.Candidate(index=0, finish_reason="STOP")])
+        calls, output = await self.run_stream(
+            [[first, middle, final, stop]], output_limit=200000,
+            request_fields=self.tavern_fields(), timings={"express_stream_idle_seconds": 1},
+        )
+        self.assertEqual(calls, 1)
+        self.assertIn('"finish_reason": "stop"', output)
+
     async def test_first_segment_length_limit_finishes_without_a_new_request(self):
         from google.genai import types
 
@@ -1059,6 +1137,37 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RouteTests(unittest.IsolatedAsyncioTestCase):
+    def test_express_prefill_tag_guard_follows_console_setting(self):
+        from upstreams.express_sdk import ExpressSDKUpstream
+
+        request = OpenAIRequest(model="gemini-4-carbon", stream=True, messages=[
+            {"role": "user", "content": "Write a scene."},
+            {"role": "assistant", "content": "<think>Draft heading"},
+        ])
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled), patch.object(api_helpers.app_state, "get_effective_settings",
+                    return_value={"prefill_mode": "keep_turn", "prefill_cot_guard": enabled}):
+                context, error = ExpressSDKUpstream().prepare_express_context(request)
+                self.assertIsNone(error)
+                self.assertEqual(context["prefill_text"], "<think>Draft heading")
+                instruction = context["request_obj"].messages[-1].content
+                self.assertEqual("</think>" in instruction, enabled)
+
+    def test_live_body_idle_tracks_the_last_body_update(self):
+        from live_tracker import LiveRequestTracker
+
+        tracker = LiveRequestTracker()
+        clock = SimpleNamespace(now=100.0)
+        with patch("live_tracker.time", SimpleNamespace(monotonic=lambda: clock.now, time=lambda: clock.now)):
+            req_id = tracker.start(model="fixture")
+            self.assertIsNone(tracker.snapshot()[0]["body_idle_sec"])
+            tracker.update(req_id, add_chars=30)
+            clock.now += 20
+            tracker.update(req_id, add_thought_chars=4)
+            self.assertEqual(tracker.snapshot()[0]["body_idle_sec"], 20)
+            tracker.update(req_id, add_chars=9)
+            self.assertEqual(tracker.snapshot()[0]["body_idle_sec"], 0)
+
     async def test_dashboard_password_cannot_be_saved_or_probed_as_express_key(self):
         import tempfile
         from unittest.mock import AsyncMock
@@ -1122,6 +1231,7 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue('id="express_stream_timeout_minutes"' in page.text)
                     self.assertIn('id="express_unary_long_decode"', page.text)
                     self.assertIn('id="tag_stop_name"', page.text)
+                    self.assertEqual(page.text.count('id="prefill_cot_guard"'), 1)
                     self.assertEqual((await client.get("/api/live")).status_code, 200)
                     js = await client.get("/static/app.js")
                     self.assertEqual(js.status_code, 200)
@@ -1129,6 +1239,7 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
                     key = "express_stream_timeout_minutes"
                     route = "/api/settings"
                     self.assertEqual((await client.get(route)).json()[key], 10)
+                    self.assertEqual((await client.get(route)).json()["express_stream_idle_seconds"], 0)
                     updated = await client.post(route, json={key: 20})
                     self.assertEqual(updated.status_code, 200)
                     self.assertEqual(updated.json()[key], 20)

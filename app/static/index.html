@@ -22,7 +22,7 @@
       document.documentElement.setAttribute("data-theme", saved);
     })();
   </script>
-  <link rel="stylesheet" href="/static/app.css?v=key-editor" />
+  <link rel="stylesheet" href="/static/app.css?v=settings-controls" />
 </head>
 <body>
   <!-- MOBILE TOPBAR (<768px) -->
@@ -783,8 +783,6 @@
                     <div><span class="help-code">prefill_suppress_thinking</span></div>
                   </div>
                 </div>
-                <input type="checkbox" id="prefill_cot_guard" class="sr-only" checked />
-
                 <!-- Collapsible Advanced Injection Drawer -->
                 <details class="adv-details">
                   <summary>
@@ -912,19 +910,50 @@
 
               <div id="imageNote" class="note-box"></div>
             </div>
-            <details class="glass-card" style="margin-top:14px;padding:15px 18px;">
-              <summary class="card-title">正文预算、截停与采样</summary>
-                  <div class="form-grid-2" style="margin-bottom:12px;">
-                    <div class="field-group"><label class="field-label" for="default_max_tokens">默认输出上限（留空由模型决定）</label><input id="default_max_tokens" min="1" step="1" type="number" class="field-input num" oninput="onParamChange()" /></div>
-                    <div class="field-group"><label class="field-label" for="default_temperature">默认 temperature</label><input id="default_temperature" min="0" step="any" type="number" class="field-input num" oninput="onParamChange()" /></div>
-                    <div class="field-group"><label class="field-label" for="default_top_p">默认 top_p</label><input id="default_top_p" min="0" max="1" step="any" type="number" class="field-input num" oninput="onParamChange()" /></div>
-                    <div class="field-group"><label class="field-label" for="sampling_policy">采样下发方式</label><select id="sampling_policy" class="field-input" onchange="onParamChange()"><option value="auto">自动</option><option value="deprecated">强制剥离</option><option value="allowed">强制保留</option></select></div>
-                    <div class="field-group"><label class="field-label" for="tag_stop_name">截停标签（留空关闭）</label><input id="tag_stop_name" maxlength="64" class="field-input" oninput="onParamChange()" /></div>
+            <details class="glass-card settings-disclosure body-options">
+              <summary>
+                <span class="card-title">正文预算、截停与采样</span>
+                <span class="disclosure-action" aria-hidden="true"><span class="disclosure-expand">展开</span><span class="disclosure-collapse">收起</span></span>
+              </summary>
+              <div class="body-options-content">
+                <div class="form-grid-2">
+                  <div class="field-group"><label class="field-label" for="default_max_tokens">默认输出上限（留空由模型决定）</label><input id="default_max_tokens" min="1" step="1" type="number" class="field-input num" oninput="onParamChange()" /></div>
+                  <div class="field-group"><label class="field-label" for="default_temperature">默认 temperature</label><input id="default_temperature" min="0" step="any" type="number" class="field-input num" oninput="onParamChange()" /></div>
+                  <div class="field-group"><label class="field-label" for="default_top_p">默认 top_p</label><input id="default_top_p" min="0" max="1" step="any" type="number" class="field-input num" oninput="onParamChange()" /></div>
+                  <div class="field-group"><label class="field-label" for="sampling_policy">采样下发方式</label><select id="sampling_policy" class="field-input" onchange="onParamChange()"><option value="auto">自动</option><option value="deprecated">强制剥离</option><option value="allowed">强制保留</option></select></div>
+                </div>
+                <div class="body-tag-settings" role="group" aria-labelledby="bodyTagHeading">
+                  <h3 class="setting-title" id="bodyTagHeading">标签截停</h3>
+                  <p class="setting-desc">适用于未挂客户端工具的单候选正文流。达到设定次数后，在对应的结束标签处收尾。</p>
+                  <div class="form-grid-3">
+                    <div class="field-group"><label class="field-label" for="tag_stop_name">截停标签</label><input id="tag_stop_name" maxlength="64" class="field-input" placeholder="例如 UpdateVariable，留空关闭" oninput="onParamChange()" /></div>
                     <div class="field-group"><label class="field-label" for="tag_stop_count">完整标签对次数</label><input id="tag_stop_count" min="1" max="999" step="1" type="number" class="field-input num" oninput="onParamChange()" /></div>
-                    <div class="field-group"><label class="field-label" for="tag_stop_exempt">豁免标签</label><input id="tag_stop_exempt" maxlength="64" class="field-input" oninput="onParamChange()" /></div>
-                    <label class="field-label"><input type="checkbox" id="express_unary_long_decode" onchange="onParamChange()" /> Gemini 4 非流式／假流式超长自动续接</label>
-                    <label class="field-label"><input type="checkbox" id="prefill_cot_guard" onchange="onParamChange()" /> 预填充思考闭合保护</label>
+                    <div class="field-group"><label class="field-label" for="tag_stop_exempt">豁免标签</label><input id="tag_stop_exempt" maxlength="64" class="field-input" placeholder="此标签内的截停标签不计数" oninput="onParamChange()" /></div>
                   </div>
+                </div>
+                <div class="form-grid-2">
+                  <label class="model-option-toggle">
+                    <span class="model-option-copy">
+                      <span class="setting-title" id="unaryLongDecodeLabel">Gemini 4 超长自动续接</span>
+                      <span class="setting-desc" id="unaryLongDecodeDesc">用于 Express 非流式和假流式的长回复。</span>
+                    </span>
+                    <span class="switch">
+                      <input type="checkbox" role="switch" id="express_unary_long_decode" aria-labelledby="unaryLongDecodeLabel" aria-describedby="unaryLongDecodeDesc" onchange="onParamChange()" />
+                      <span class="switch-track" aria-hidden="true"></span>
+                    </span>
+                  </label>
+                  <label class="model-option-toggle">
+                    <span class="model-option-copy">
+                      <span class="setting-title" id="prefillCotGuardLabel">预填充标签闭合保护</span>
+                      <span class="setting-desc" id="prefillCotGuardDesc">提示模型补齐预填充中未闭合的思考标签。</span>
+                    </span>
+                    <span class="switch">
+                      <input type="checkbox" role="switch" id="prefill_cot_guard" aria-labelledby="prefillCotGuardLabel" aria-describedby="prefillCotGuardDesc" onchange="onParamChange()" />
+                      <span class="switch-track" aria-hidden="true"></span>
+                    </span>
+                  </label>
+                </div>
+              </div>
             </details>
           </div>
 
@@ -1128,10 +1157,14 @@
                     </div>
                   </div>
 
-                  <details style="margin-bottom:12px;">
-                    <summary class="field-label">请求期限与续传缓冲</summary>
-                  <div class="form-grid-2" style="margin-bottom:12px;">
+                  <details class="adv-details settings-disclosure request-timing">
+                    <summary>
+                      <span>请求期限与续传缓冲</span>
+                      <span class="disclosure-action" aria-hidden="true"><span class="disclosure-expand">展开</span><span class="disclosure-collapse">收起</span></span>
+                    </summary>
+                    <div class="form-grid-2 request-timing-fields">
                     <div class="field-group"><label class="field-label" for="express_stream_timeout_minutes">Express 真流式期限（分钟）</label><input id="express_stream_timeout_minutes" data-generation-timing min="1" max="240" step="1" required type="number" class="field-input num" oninput="onParamChange()" /></div>
+                    <div class="field-group"><label class="field-label" for="express_stream_idle_seconds">Express 出文后停滞检测（秒）</label><input id="express_stream_idle_seconds" data-generation-timing min="0" max="3600" step="1" required type="number" class="field-input num" oninput="onParamChange()" /><small class="card-sub">长回复抗截断模式可选。默认 0 为关闭。正文、思考或新检查点都会重新计时。</small></div>
                     <div class="field-group"><label class="field-label" for="express_fake_stream_timeout_minutes">Express 假流式期限（分钟）</label><input id="express_fake_stream_timeout_minutes" data-generation-timing min="1" max="240" step="1" required type="number" class="field-input num" oninput="onParamChange()" /></div>
                     <div class="field-group"><label class="field-label" for="express_unary_timeout_minutes">Express 非流式期限（分钟）</label><input id="express_unary_timeout_minutes" data-generation-timing min="1" max="240" step="1" required type="number" class="field-input num" oninput="onParamChange()" /></div>
                     <div class="field-group"><label class="field-label" for="express_unary_long_decode_timeout_minutes">Express 超长一元期限（分钟）</label><input id="express_unary_long_decode_timeout_minutes" data-generation-timing min="1" max="240" step="1" required type="number" class="field-input num" oninput="onParamChange()" /></div>
@@ -1142,7 +1175,7 @@
                     <div class="field-group"><label class="field-label" for="resumable_disconnect_grace_seconds">出字前断连宽限（秒）</label><input id="resumable_disconnect_grace_seconds" data-generation-timing min="0" max="300" step="0.5" required type="number" class="field-input num" oninput="onParamChange()" /></div>
                     <div class="field-group"><label class="field-label" for="resumable_delivered_ttl_seconds">已交付缓冲保留（秒）</label><input id="resumable_delivered_ttl_seconds" data-generation-timing min="0" max="86400" step="1" required type="number" class="field-input num" oninput="onParamChange()" /></div>
                     <div class="field-group"><label class="field-label" for="resumable_early_error_ttl_seconds">早期失败缓冲保留（秒）</label><input id="resumable_early_error_ttl_seconds" data-generation-timing min="0" max="86400" step="1" required type="number" class="field-input num" oninput="onParamChange()" /></div>
-                  </div>
+                    </div>
                   </details>
                   <div class="setting-item">
                     <div class="setting-row">
@@ -1337,6 +1370,6 @@
   <!-- Toast Host -->
   <div class="toast-host" id="toastHost"></div>
 
-  <script src="/static/app.js?v=record-chars"></script>
+  <script src="/static/app.js?v=stream-idle"></script>
 </body>
 </html>

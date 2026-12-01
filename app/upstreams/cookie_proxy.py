@@ -1995,13 +1995,17 @@ class CookieProxyUpstream(BaseUpstream):
         synth_tool_name = sandbox_spec.emit_tool_name if sandbox_spec.enabled else ""
 
         _prefill_mode = _inj_settings.get("prefill_mode", app_config.DEFAULT_SETTINGS["prefill_mode"])
+        guard_prefill_tag = (
+            not _profile["is_image"]
+            and _inj_settings.get("prefill_cot_guard", app_config.DEFAULT_SETTINGS["prefill_cot_guard"]) is True
+        )
         if _prefill_mode != "off" or synth_tool_name:
             _new_msgs, prefill_text, prefill_active = apply_prefill_compat(
                 request_obj.messages,
                 _prefill_mode,
                 allow_model_last=not _profile["requires_user_last_turn"],
                 instruction_template=_prefill_tpl(_inj_settings.get("prefill_instruction", ""), _profile["is_image"]),
-                cot_guard=not _profile["is_image"],
+                cot_guard=guard_prefill_tag,
                 synthetic_tool_name=synth_tool_name,
                 has_callable_client_tools=bool(sandbox_spec.real_tool_names),
             )
@@ -2077,7 +2081,7 @@ class CookieProxyUpstream(BaseUpstream):
                         _prefill_mode,
                         allow_model_last=not _profile["requires_user_last_turn"],
                         instruction_template=_prefill_tpl(_inj_settings.get("prefill_instruction", ""), _profile["is_image"]),
-                        cot_guard=not _profile["is_image"],
+                        cot_guard=guard_prefill_tag,
                         synthetic_tool_name="",
                         has_callable_client_tools=False,
                     )

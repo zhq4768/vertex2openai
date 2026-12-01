@@ -19,6 +19,7 @@ from express_resume import (
     NATIVE_STREAM_BUDGET,
     TAVERN_MAX_EXTRA_SEGMENTS,
     TAVERN_REPLY_TOOL,
+    ExpressStreamIdleTimeout,
     StreamTrace,
     TextContinuation,
     express_wire_args,
@@ -1979,6 +1980,7 @@ async def execute_unified_completion(
                                 received_reply_thought = False
                                 resume_retry_max = 0 if disable_retries else app_state.get_generation_timing("express_resume_retry_max")
                                 resume_retry_seconds = app_state.get_generation_timing("express_resume_retry_seconds")
+                                stream_idle_seconds = app_state.get_generation_timing("express_stream_idle_seconds") if text_continuation else 0
                                 async def wait_for_resume(seconds):
                                     deadline = time.monotonic() + seconds
                                     while True:
@@ -2018,6 +2020,7 @@ async def execute_unified_completion(
                                             retry_max=resume_retry_max,
                                             retry_interval=resume_retry_seconds,
                                             wait_retry=wait_for_resume,
+                                            idle_seconds=stream_idle_seconds,
                                         )
                                         tool_indexer = ToolCallIndexer(
                                             synthetic_tool_name=synth_tool_name,
@@ -2319,6 +2322,7 @@ async def execute_unified_completion(
                                         recovery_delay = native_trace.text_recovery_delay if native_trace else None
                                         end_reason = (
                                             f"HTTP {interrupted.code}" if isinstance(interrupted, APIError)
+                                            else "上游输出停滞" if isinstance(interrupted, ExpressStreamIdleTimeout)
                                             else "HTTP 400" if rejected_resume else raw_upstream_finish_reason
                                         )
                                         if text_continuation is not None:
@@ -2373,7 +2377,7 @@ async def execute_unified_completion(
                                                     await wait_for_resume(recovery_delay)
                                                 continue
                                             if recovery_delay is not None:
-                                                native_trace.log("HTTP 503 · 停止正文续写（本段无新增正文或预算已用完）")
+                                                native_trace.log(f"{end_reason} · 停止正文续写（本段无新增正文或预算已用完）")
                                         if rejected_resume is not None:
                                             raise rejected_resume
                                         if interrupted is not None:

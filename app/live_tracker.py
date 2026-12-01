@@ -31,6 +31,7 @@ class _LiveRequest:
         "connect_done_mono",
         "think_start_mono",
         "body_start_mono",
+        "last_body_mono",
         "chars",
         "thought_chars",
         "retries",
@@ -61,6 +62,7 @@ class _LiveRequest:
         self.connect_done_mono: Optional[float] = None
         self.think_start_mono: Optional[float] = None
         self.body_start_mono: Optional[float] = None
+        self.last_body_mono: Optional[float] = None
         self.chars = 0
         self.thought_chars = 0
         self.retries = 0
@@ -100,6 +102,7 @@ class _LiveRequest:
             "conn_sec": conn_sec,
             "think_sec": think_sec,
             "chars": self.chars,
+            "body_idle_sec": round(now_m - self.last_body_mono, 1) if self.last_body_mono is not None else None,
             "thought_chars": self.thought_chars,
             "tps_est": tps_est,
             "retries": self.retries,
@@ -194,6 +197,7 @@ class LiveRequestTracker:
                     item.phase = "thinking"
             if add_chars > 0:
                 item.chars += int(add_chars)
+                item.last_body_mono = now_m
                 if item.connect_done_mono is None:
                     item.connect_done_mono = now_m
                 if item.body_start_mono is None:

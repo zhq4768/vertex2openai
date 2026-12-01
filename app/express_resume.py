@@ -368,8 +368,28 @@ def express_wire_args(contents, config):
     return {"contents": contents, "config": call_config}
 
 
+class ExpressStreamIdleTimeout(TimeoutError):
+    def __init__(self, seconds):
+        super().__init__(f"Express 上游输出停滞，等待 {seconds:g} 秒未收到正文、思考或新的检查点。")
+
+
+async def _read_stream_frame(stream, idle_left, idle_seconds):
+    if idle_left is None:
+        return await anext(stream)
+    if idle_left <= 0:
+        raise ExpressStreamIdleTimeout(idle_seconds)
+    timeout = asyncio.timeout(idle_left)
+    try:
+        async with timeout:
+            return await anext(stream)
+    except TimeoutError as error:
+        if timeout.expired():
+            raise ExpressStreamIdleTimeout(idle_seconds) from error
+        raise
+
+
 async def stream_express_content(models, *, model, contents, config, trace=None, text_followup=False,
-                                 retry_max=1, retry_interval=2, wait_retry=asyncio.sleep):
+                                 retry_max=1, retry_interval=2, wait_retry=asyncio.sleep, idle_seconds=0):
     """Follow a checkpoint only while the client is still at that checkpoint."""
     native_enabled = ((config.get("max_output_tokens") or 0) > NATIVE_STREAM_BUDGET
                       and config.get("automatic_continuation") is not False
@@ -387,6 +407,7 @@ async def stream_express_content(models, *, model, contents, config, trace=None,
     used_tokens = set()
     retry_counts = {}
     prior_usage = None
+    loop = asyncio.get_running_loop()
     while True:
         call_config = {**config, "automatic_continuation": False}
         if token:
@@ -396,6 +417,8 @@ async def stream_express_content(models, *, model, contents, config, trace=None,
         progress_after_checkpoint = False
         received_frame = False
         received_payload = False
+        received_body = False
+        idle_left = None
         terminal = False
         continuation = False
         hop_usage = None
@@ -411,16 +434,22 @@ async def stream_express_content(models, *, model, contents, config, trace=None,
             async with aclosing(stream):
                 while True:
                     context_token = _ACTIVE_TRACE.set(trace)
+                    read_started = loop.time()
                     try:
-                        frame = await anext(stream)
+                        frame = await _read_stream_frame(stream, idle_left, idle_seconds)
                     except StopAsyncIteration:
                         break
                     finally:
                         _ACTIVE_TRACE.reset(context_token)
+                    # Count only upstream read time so a slow client cannot trip the watchdog.
+                    if idle_left is not None:
+                        idle_left -= loop.time() - read_started
                     received_frame = True
                     if frame.prompt_feedback and frame.prompt_feedback.block_reason:
                         terminal = True
                     frame_has_body = False
+                    frame_has_thought = False
+                    prior_checkpoint = checkpoint
                     for candidate in frame.candidates or []:
                         parts = getattr(candidate.content, "parts", None) or []
                         if not received_payload and (parts or candidate.continuation_token):
@@ -433,6 +462,7 @@ async def stream_express_content(models, *, model, contents, config, trace=None,
                         )
                         frame_has_body |= has_body
                         has_thought = any(p.text and p.thought for p in parts)
+                        frame_has_thought |= has_thought
                         if (has_body or has_thought) and trace.last_payload_wire_call != trace.started_hops:
                             trace.last_payload_wire_call = trace.started_hops
                             trace.log(f"上游请求 {trace.wire_calls or '未记录'} · 收到数据（正文或工具={has_body}, 思考={has_thought}）")
@@ -448,7 +478,10 @@ async def stream_express_content(models, *, model, contents, config, trace=None,
                         elif candidate.finish_reason not in (None, "FINISH_REASON_UNSPECIFIED"):
                             terminal = True
                     if frame_has_body:
+                        received_body = True
                         trace.observe_body()
+                    if idle_seconds and received_body and (frame_has_body or frame_has_thought or checkpoint != prior_checkpoint):
+                        idle_left = idle_seconds
                     if frame.usage_metadata is not None:
                         hop_snapshot = _merge_usage_snapshot(hop_snapshot, frame.usage_metadata)
                         hop_usage = _combine_usage(prior_usage, hop_snapshot)
@@ -464,15 +497,25 @@ async def stream_express_content(models, *, model, contents, config, trace=None,
                     yield frame
         except (APIError, httpx.TransportError, ClientConnectionError, TimeoutError) as exc:
             error = exc
-            kind = f"HTTP/API {exc.code}" if isinstance(exc, APIError) else type(exc).__name__
+            kind = f"HTTP/API {exc.code}" if isinstance(exc, APIError) else (
+                str(exc) if isinstance(exc, ExpressStreamIdleTimeout) else type(exc).__name__
+            )
             trace.log(f"上游异常 · {kind} · 检查点={bool(checkpoint or token)} · 检查点之后有负载={progress_after_checkpoint}")
 
         if terminal:
-            if error is not None:
+            if isinstance(error, ExpressStreamIdleTimeout):
+                trace.log("已收到结束状态，关闭停滞的上游流")
+            elif error is not None:
                 raise error
             return
 
         next_token = checkpoint if not progress_after_checkpoint else None
+        if isinstance(error, ExpressStreamIdleTimeout):
+            if retry_max <= 0:
+                next_token = None
+            elif not next_token and can_fall_back and received_body:
+                trace.text_recovery_delay = 0.0
+                trace.log("输出停滞 · 没有可安全重放的检查点 · 尝试正文续写")
         if isinstance(error, APIError):
             if (error.code == 400 and error.status == "INVALID_ARGUMENT" and token
                     and not received_frame and can_fall_back):
@@ -510,7 +553,8 @@ async def stream_express_content(models, *, model, contents, config, trace=None,
         if next_token:
             token = next_token
             prior_usage = hop_usage if hop_usage is not None else prior_usage
-            trace.log("使用最新检查点接续原请求")
+            trace.log("输出停滞 · 使用最新检查点接续原请求" if isinstance(error, ExpressStreamIdleTimeout)
+                      else "使用最新检查点接续原请求")
             continue
 
         if error is None and (continuation or checkpoint or token):
