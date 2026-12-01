@@ -5,47 +5,56 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="color-scheme" content="light dark" />
   <title>agentplatform2api · 控制台</title>
-  <link rel="icon" type="image/webp" href="/avatar.webp" />
+  <link rel="icon" type="image/webp" href="/static/avatar.webp" />
   <script>
     (function () {
-      var valid = { "sky-day": 1, "sky-night": 1, "sakura-day": 1, "sakura-night": 1 };
+      var valid = { "sky-day": 1, "paper-day": 1, "pop-day": 1, "star-night": 1, "lacquer-night": 1, "vinyl-night": 1 };
+      var migrate = { "sakura-day": "paper-day", "sky-night": "star-night", "sakura-night": "lacquer-night", "hud-night": "lacquer-night" };
       var saved = "";
       try { saved = localStorage.getItem("ap2a_theme") || ""; } catch (e) {}
+      if (migrate[saved]) saved = migrate[saved];
       if (!valid[saved]) {
         try {
           var legacy = localStorage.getItem("ap_theme");
-          if (legacy === "dark") saved = "sakura-night";
-          else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) saved = "sky-night";
+          if (legacy === "dark") saved = "vinyl-night";
+          else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) saved = "star-night";
           else saved = "sky-day";
         } catch (e) { saved = "sky-day"; }
       }
       document.documentElement.setAttribute("data-theme", saved);
     })();
   </script>
-  <link rel="stylesheet" href="/static/app.css?v=settings-controls" />
+  <link rel="stylesheet" href="/static/app.css?v=20261201" />
 </head>
-<body>
+<body data-avatar-mood="idle">
+  <div class="theme-fx-bg" id="themeFxBg" aria-hidden="true"></div>
+  <div class="theme-fx" id="themeFx" aria-hidden="true"></div>
   <!-- MOBILE TOPBAR (<768px) -->
   <header class="mobile-topbar">
     <div class="mobile-brand">
-      <img class="mobile-avatar" src="/avatar.webp" alt="429 娘" />
+      <span class="avatar-ring mobile-ring" title="429 娘 · 实时状态呼吸环">
+        <img class="mobile-avatar" src="/static/avatar.webp" alt="429 娘" />
+      </span>
       <div class="truncate">
         <div class="brand-title">agentplatform2api <span class="sparkle">✦</span></div>
       </div>
       <span class="live-dot" title="服务在线"></span>
     </div>
     <div class="mobile-top-actions">
-      <button class="btn-icon" id="mobThemeBtn" aria-label="切换主题" title="切换主题">
+      <button class="btn-icon" id="mobSfxBtn" type="button" onclick="toggleSfx()" aria-label="切换触控音效" title="触控音效：关">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>
+      </button>
+      <button class="btn-icon" id="mobThemeBtn" type="button" popovertarget="mobileThemePopover" aria-label="切换主题" title="切换主题">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>
       </button>
-      <button class="btn-icon" id="mobCopyBtn" aria-label="复制 /v1 地址" title="复制 /v1 地址">
+      <button class="btn-icon" id="mobCopyBtn" type="button" aria-label="复制 /v1 地址" title="复制 /v1 地址">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
       </button>
     </div>
   </header>
 
-  <!-- Mobile Theme Popover -->
-  <div class="mobile-popover" id="mobileThemePopover">
+  <!-- Mobile Theme Popover (Native Popover API Top Layer + fallback) -->
+  <div class="mobile-popover" id="mobileThemePopover" popover="auto">
     <div class="sidebar-label" style="margin-bottom:10px;">
       <span>主题配色 <span class="sparkle">✦</span></span>
       <span id="mobThemeName" style="color:var(--primary-text);">晴空汽水</span>
@@ -62,7 +71,10 @@
     <!-- Desktop Left Sidebar -->
     <aside class="sidebar">
       <div class="brand-box">
-        <img class="brand-avatar" src="/avatar.webp" alt="429 娘" />
+        <span class="avatar-ring" title="429 娘 · 实时状态呼吸环">
+          <img class="brand-avatar" src="/static/avatar.webp" alt="429 娘" />
+          <span class="avatar-tag" aria-hidden="true">429</span>
+        </span>
         <div class="brand-meta">
           <div class="brand-title">agentplatform2api <span class="sparkle">✦</span></div>
           <div class="brand-status">
@@ -103,6 +115,10 @@
 
       <div class="sidebar-actions">
         <div style="font-size:11.5px;color:var(--text-muted);padding:0 10px 2px;" id="sideUptimeText">已运行 0.0 h</div>
+        <button class="side-btn" id="sideSfxBtn" onclick="toggleSfx()">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>
+          <span id="sideSfxText">触控音效：关</span>
+        </button>
         <button class="side-btn" id="sideCopyBtn">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
           复制 /v1 接口地址
@@ -405,11 +421,11 @@
                   <span>Google Cookie（支持 Header 字符串或 Cookie-Editor JSON 自动解析）</span>
                   <span class="pill" id="cookieStatePill">未配置</span>
                 </label>
-                <textarea id="cookieInput" class="field-textarea mono" style="min-height:76px;font-size:12px;" placeholder="粘贴 console.cloud.google.com 的完整 Cookie（支持 Header 字符串或 Cookie-Editor JSON）"></textarea>
+                <textarea id="cookieInput" class="field-textarea mono" style="min-height:76px;font-size:12px;" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" placeholder="粘贴 console.cloud.google.com 的完整 Cookie（支持 Header 字符串或 Cookie-Editor JSON）"></textarea>
               </div>
               <div class="field-group">
                 <label class="field-label" for="cookieProj">Google Cloud Project ID（支持粘贴控制台 URL 自动提取）</label>
-                <input id="cookieProj" class="field-input mono" placeholder="例如：my-gcp-project-123456（或含 ?project=xxx 的链接）" />
+                <input id="cookieProj" type="text" class="field-input mono" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" placeholder="例如：my-gcp-project-123456（或含 ?project=xxx 的链接）" />
               </div>
               <div class="field-group" style="justify-content:flex-end;">
                 <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -1304,13 +1320,17 @@
           <div class="glass-card" id="logsSubTerminal" style="display:none;">
             <div class="log-toolbar">
               <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;flex:1;">
-                <input class="field-input" id="termSearch" placeholder="按关键字过滤日志（点击任意单行可复制）…" style="max-width:320px;padding:7px 11px;font-size:12.5px;" oninput="renderTerminal()" />
+                <input class="field-input" id="termSearch" type="search" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" placeholder="按关键字过滤日志（点击任意单行可复制）…" style="max-width:320px;padding:7px 11px;font-size:12.5px;" oninput="renderTerminal()" />
                 <button class="btn btn-ghost btn-sm" id="termPauseBtn" onclick="toggleTermPause()">自动置底：开</button>
               </div>
               <div style="display:flex;gap:8px;">
                 <button class="btn btn-ghost btn-sm" onclick="copyAllLogs()">复制全部</button>
                 <button class="btn btn-danger-soft btn-sm" onclick="clearTerminal()">清空面板</button>
               </div>
+            </div>
+            <div class="term-chrome" aria-hidden="true">
+              <span class="term-chrome-dots"><i></i><i></i><i></i></span>
+              <span class="term-chrome-label"></span>
             </div>
             <div class="terminal-box" id="terminalBox"></div>
           </div>
@@ -1354,22 +1374,22 @@
     </div>
   </div>
 
-  <!-- UNSAVED GUARD MODAL -->
-  <div class="overlay" id="dirtyModal">
+  <!-- UNSAVED GUARD MODAL (Native <dialog> Top Layer with Esc / Back-gesture & scroll lock) -->
+  <dialog class="native-modal" id="dirtyModal" aria-labelledby="dirtyModalTitle" closedby="any">
     <div class="glass-card modal-card">
-      <h3 style="margin:0 0 6px;font-size:16px;">有未保存的参数修改</h3>
+      <h3 id="dirtyModalTitle" style="margin:0 0 6px;font-size:16px;">有未保存的参数修改</h3>
       <p style="margin:0;font-size:13px;color:var(--text-secondary);">当前模型参数页还有尚未保存的改动，是否先保存再离开？</p>
       <div class="modal-actions">
-        <button class="btn btn-ghost btn-sm" onclick="closeDirtyModal()">留在此页</button>
-        <button class="btn btn-danger-soft btn-sm" onclick="confirmDirtyAction(false)">放弃并切换</button>
-        <button class="btn btn-primary btn-sm" onclick="confirmDirtyAction(true)">保存并切换</button>
+        <button type="button" class="btn btn-ghost btn-sm" autofocus onclick="closeDirtyModal()">留在此页</button>
+        <button type="button" class="btn btn-danger-soft btn-sm" onclick="confirmDirtyAction(false)">放弃并切换</button>
+        <button type="button" class="btn btn-primary btn-sm" onclick="confirmDirtyAction(true)">保存并切换</button>
       </div>
     </div>
-  </div>
+  </dialog>
 
   <!-- Toast Host -->
   <div class="toast-host" id="toastHost"></div>
 
-  <script src="/static/app.js?v=stream-idle"></script>
+  <script src="/static/app.js?v=20261201"></script>
 </body>
 </html>
