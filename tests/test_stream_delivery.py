@@ -93,6 +93,107 @@ class BufferTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("saved", replay)
         self.assertTrue(buf.fully_delivered)
 
+    async def test_console_stop_discards_stream_but_network_disconnect_can_replay(self):
+        from fastapi.responses import StreamingResponse
+        from live_tracker import LiveRequestTracker
+        from resumable import ResumableStore
+        from routes import admin_api as admin, chat_api as chat
+
+        store = ResumableStore()
+        tracker = LiveRequestTracker()
+        old_closed = asyncio.Event()
+        request_ids = []
+        completion = OpenAIRequest(model="gemini-4-carbon", stream=True, messages=[])
+
+        async def upstream(_, detached):
+            req_id = tracker.start(model=completion.model)
+            request_ids.append(req_id)
+            detached.bind_live_request(req_id)
+            first = len(request_ids) == 1
+
+            async def body():
+                try:
+                    yield event({"content": "old reply" if first else "new reply"})
+                    if first:
+                        await asyncio.Future()
+                    yield DONE_FRAME
+                finally:
+                    tracker.finish(req_id)
+                    if first:
+                        old_closed.set()
+
+            return StreamingResponse(body())
+
+        with patch.object(chat, "_call_upstream", side_effect=upstream), \
+             patch.object(chat, "resumable_store", store), \
+             patch.object(admin, "resumable_store", store), \
+             patch.object(admin, "live_tracker", tracker):
+            first = await chat._resumable_stream(request(), completion, "offline-test")
+            stream_id = first.headers["x-resume-id"]
+            reader = first.body_iterator
+            await anext(reader)
+            self.assertIn("old reply", await asyncio.wait_for(anext(reader), 1))
+            await reader.aclose()
+
+            resumed = await chat._resumable_stream(request(), completion, "offline-test")
+            self.assertEqual(resumed.headers["x-resumable-replay"], "1")
+            reader = resumed.body_iterator
+            await anext(reader)
+            self.assertIn("old reply", await asyncio.wait_for(anext(reader), 1))
+            self.assertEqual(len(request_ids), 1)
+
+            stop = await admin.abort_live_request_api(request_ids[0], _auth=True)
+            self.assertEqual(stop.status_code, 200)
+            self.assertIsNone(await store.get(stream_id))
+            self.assertEqual(await asyncio.wait_for(anext(reader), 1), DONE_FRAME)
+            await reader.aclose()
+
+            reroll = await chat._resumable_stream(request(), completion, "offline-test")
+            self.assertEqual(reroll.headers["x-resume-id"], stream_id)
+            self.assertNotIn("x-resumable-replay", reroll.headers)
+            self.assertEqual(len(request_ids), 2)
+            await asyncio.wait_for(old_closed.wait(), 1)
+            self.assertIn("new reply", "".join([chunk async for chunk in reroll.body_iterator]))
+
+    async def test_console_stop_aborts_unary_waiters_without_dropping_reroll(self):
+        from fastapi.responses import JSONResponse
+        from live_tracker import LiveRequestTracker
+        from resumable import ResumableStore
+        from routes import admin_api as admin, chat_api as chat
+
+        store = ResumableStore()
+        tracker = LiveRequestTracker()
+        started = asyncio.Event()
+        request_ids = []
+        completion = OpenAIRequest(model="gemini-4-carbon", stream=False, messages=[])
+
+        async def upstream(_, detached):
+            req_id = tracker.start(model=completion.model, is_stream=False)
+            request_ids.append(req_id)
+            detached.bind_live_request(req_id)
+            try:
+                if len(request_ids) == 1:
+                    started.set()
+                    await asyncio.Future()
+                return JSONResponse(content={"reply": "new reply"})
+            finally:
+                tracker.finish(req_id)
+
+        with patch.object(chat, "_call_upstream", side_effect=upstream), \
+             patch.object(chat, "_json_wait_seconds", return_value=5), \
+             patch.object(chat, "resumable_store", store), \
+             patch.object(admin, "resumable_store", store), \
+             patch.object(admin, "live_tracker", tracker):
+            old = asyncio.create_task(chat._resumable_json(request(), completion, "offline-test"))
+            await asyncio.wait_for(started.wait(), 1)
+            stop = await admin.abort_live_request_api(request_ids[0], _auth=True)
+            self.assertEqual(stop.status_code, 200)
+            new = await chat._resumable_json(request(), completion, "offline-test")
+            self.assertEqual((await asyncio.wait_for(old, 1)).status_code, 499)
+            self.assertEqual(new.status_code, 200)
+            self.assertEqual(json.loads(new.body), {"reply": "new reply"})
+            self.assertEqual(len(request_ids), 2)
+
     async def test_error_frame_is_not_reported_as_success(self):
         buf = ResumableBuffer("error")
         await pump_stream(buf, frames('data: {"error":{"message":"upstream down"}}\n\n', DONE_FRAME))

@@ -111,6 +111,8 @@ class ResumableBuffer:
         self.id = stream_id
         self.model = model
         self.kind = kind
+        self.live_request_id: Optional[str] = None
+        self.pump_started = False
         self.created_at = time.time()
         self.finished_at: Optional[float] = None
         self.last_access = self.created_at
@@ -151,6 +153,8 @@ class ResumableBuffer:
     async def finish(self, status: str = "done", error: Optional[str] = None,
                      payload: Optional[dict] = None, status_code: Optional[int] = None) -> None:
         async with self._cond:
+            if self.status == "cancelled":
+                return
             self.status = status
             self.error = error
             if payload is not None:
@@ -301,6 +305,18 @@ class ResumableStore:
             self._cancel_pump_locked(stream_id)
             return self._buffers.pop(stream_id, None) is not None
 
+    async def cancel_live_request(self, req_id: str) -> bool:
+        async with self._lock:
+            buf = next((buf for buf in self._buffers.values() if buf.live_request_id == req_id), None)
+            if buf is None:
+                return False
+            await buf.finish("cancelled", error="控制台已中止请求", status_code=499)
+            self._buffers.pop(buf.id)
+            # An unstarted stream still needs to enter the upstream generator's cancellation cleanup.
+            if buf.pump_started:
+                self._cancel_pump_locked(buf.id)
+            return True
+
     async def list_meta(self) -> List[dict]:
         async with self._lock:
             return [b.meta() for b in sorted(self._buffers.values(),
@@ -400,6 +416,10 @@ class DetachedRequest:
         self._request = request
         self._buf = buf
 
+    def bind_live_request(self, req_id: str) -> None:
+        if self._buf is not None:
+            self._buf.live_request_id = req_id
+
     async def is_disconnected(self) -> bool:
         if self._buf is not None:
             return self._buf.done
@@ -425,6 +445,7 @@ def frame_with_id(seq: int, frame: str) -> str:
 
 
 async def pump_stream(buf: ResumableBuffer, body_iterator: AsyncIterator[Any]) -> None:
+    buf.pump_started = True
     error_message = None
     saw_done = False
 
@@ -436,6 +457,8 @@ async def pump_stream(buf: ResumableBuffer, body_iterator: AsyncIterator[Any]) -
         try:
             async for chunk in body_iterator:
                 text = _as_text(chunk)
+                if buf.status == "cancelled":
+                    continue
                 data = _sse_data(text).strip()
                 if data == "[DONE]":
                     saw_done = True
@@ -448,6 +471,8 @@ async def pump_stream(buf: ResumableBuffer, body_iterator: AsyncIterator[Any]) -
                 error_message = error_message or frame_error
                 await buf.append(frame_with_id(buf.next_seq, text), payload=None if frame_error else payload)
 
+            if buf.status == "cancelled":
+                return
             if not saw_done and error_message is None:
                 error_message = "上游流在结束标记前关闭，回复可能不完整。"
                 await append_error(error_message, "incomplete_stream")
@@ -519,6 +544,9 @@ async def sse_from_buffer(
             )
 
             frame = await buf.wait_next(i, timeout=hb_interval)
+            if buf.status == "cancelled":
+                yield DONE_FRAME
+                break
             if frame is not None:
                 yield frame
                 if _sse_data(frame).strip() == "[DONE]":

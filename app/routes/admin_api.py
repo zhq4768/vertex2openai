@@ -27,6 +27,7 @@ from logger import call_recorder, rt_logger, stats
 from metrics_store import key_fingerprint, metrics_store
 from model_loader import get_express_models, get_model_categories
 from models import OpenAIMessage, OpenAIRequest
+from resumable import resumable_store
 from runtime_state import app_state
 from synthetic_wrapper import create_sandbox_spec, supports_stream_fc_args
 from upstreams.express_sdk import _normalize_model_name
@@ -247,7 +248,8 @@ async def get_live_requests_api(_auth: bool = Depends(require_auth)):
 @router.post("/api/live/{req_id}/abort")
 async def abort_live_request_api(req_id: str, _auth: bool = Depends(require_auth)):
     ok = live_tracker.abort(req_id)
-    if not ok:
+    buffer_cancelled = await resumable_store.cancel_live_request(req_id)
+    if not ok and not buffer_cancelled:
         return JSONResponse(status_code=404, content={"ok": False, "error": "该请求已完成或不存在"})
     return JSONResponse(content={"ok": True, "req_id": req_id})
 

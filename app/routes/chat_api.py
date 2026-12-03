@@ -85,11 +85,18 @@ def _extract_json_response_error(resp: JSONResponse, status: int) -> str:
 
 
 async def _abort_placeholder(buf, stream_id: str, message: str, code: int = 500) -> None:
+    if buf.status == "cancelled":
+        return
     err = {"error": {"message": message[:2000], "type": "upstream_error", "code": code}}
     await buf.append(frame_with_id(buf.next_seq, f"data: {json.dumps(err, ensure_ascii=False)}\n\n"))
     await buf.append(frame_with_id(buf.next_seq, DONE_FRAME))
     await buf.finish("error", error=message)
     await resumable_store.drop(stream_id, expected=buf)
+
+
+def _console_cancelled_response() -> JSONResponse:
+    return JSONResponse(status_code=499, content=create_openai_error_response(
+        499, "控制台已中止请求。", "client_closed_request"))
 
 
 async def _resumable_stream(fastapi_request: Request, request_obj: OpenAIRequest, api_key: str):
@@ -127,6 +134,8 @@ async def _resumable_stream(fastapi_request: Request, request_obj: OpenAIRequest
         err_code, err_msg = extract_upstream_error(e)
         await _abort_placeholder(buf, stream_id, err_msg, err_code)
         raise
+    if buf.status == "cancelled":
+        return _console_cancelled_response()
     if not isinstance(resp, StreamingResponse):
         status = getattr(resp, "status_code", 500)
         detail_msg = _extract_json_response_error(resp, status)
@@ -168,7 +177,7 @@ async def _resumable_json(fastapi_request: Request, request_obj: OpenAIRequest, 
         or buf.status == "error"
         or buf.status_code >= 400
     ):
-        await resumable_store.drop(stream_id)
+        await resumable_store.drop(stream_id, expected=buf)
         buf, is_new = await resumable_store.create_if_absent(
             stream_id, model=request_obj.model, kind="json")
 
@@ -187,7 +196,7 @@ async def _resumable_json(fastapi_request: Request, request_obj: OpenAIRequest, 
                     break
                 if await fastapi_request.is_disconnected():
                     return False
-            return target_buf.payload is not None
+            return target_buf.status != "cancelled" and target_buf.payload is not None
         finally:
             target_buf.readers = max(0, target_buf.readers - 1)
 
@@ -195,21 +204,23 @@ async def _resumable_json(fastapi_request: Request, request_obj: OpenAIRequest, 
         print(f"↩️ [重放命中] {stream_id}（{id_src}）：等待或返回已缓冲的完整回复，不再重复请求上游。")
         ok = await _wait_buffer_with_disconnect(buf)
         if not ok or buf.payload is None:
+            if buf.status == "cancelled":
+                return _console_cancelled_response()
             if await fastapi_request.is_disconnected():
                 if buf.readers <= 0 and not buf.done:
-                    await resumable_store.drop(stream_id)
+                    await resumable_store.drop(stream_id, expected=buf)
                 return JSONResponse(
                     status_code=499,
                     content=create_openai_error_response(499, "客户端已断开连接，请求已取消。", "client_closed_request"),
                 )
-            await resumable_store.drop(stream_id)
+            await resumable_store.drop(stream_id, expected=buf)
             return JSONResponse(
                 status_code=504,
                 content=create_openai_error_response(504, "上游响应超时，缓冲未完成。", "timeout"),
                 headers=_resume_headers(stream_id, replay=True),
             )
         if buf.status == "error" or buf.status_code >= 400:
-            await resumable_store.drop(stream_id)
+            await resumable_store.drop(stream_id, expected=buf)
         else:
             buf.mark_delivered()
         return JSONResponse(status_code=buf.status_code, content=buf.payload,
@@ -218,6 +229,7 @@ async def _resumable_json(fastapi_request: Request, request_obj: OpenAIRequest, 
     detached = DetachedRequest(fastapi_request, buf)
 
     async def _pump_json():
+        buf.pump_started = True
         try:
             resp = await _call_upstream(request_obj, detached)
         except asyncio.CancelledError:
@@ -247,15 +259,17 @@ async def _resumable_json(fastapi_request: Request, request_obj: OpenAIRequest, 
 
     ok = await _wait_buffer_with_disconnect(buf)
     if not ok or buf.payload is None:
+        if buf.status == "cancelled":
+            return _console_cancelled_response()
         if await fastapi_request.is_disconnected():
             print(f"🛑 [客户端取消] {stream_id} 非流式请求期间客户端主动断开，正在终止上游任务。")
             if buf.readers <= 0 and not buf.done:
-                await resumable_store.drop(stream_id)
+                await resumable_store.drop(stream_id, expected=buf)
             return JSONResponse(
                 status_code=499,
                 content=create_openai_error_response(499, "客户端已断开连接，请求已取消。", "client_closed_request"),
             )
-        await resumable_store.drop(stream_id)
+        await resumable_store.drop(stream_id, expected=buf)
         return JSONResponse(
             status_code=504,
             content=create_openai_error_response(504, "上游响应超时，缓冲未完成。", "timeout"),
@@ -263,7 +277,7 @@ async def _resumable_json(fastapi_request: Request, request_obj: OpenAIRequest, 
         )
 
     if buf.status == "error" or buf.status_code >= 400:
-        await resumable_store.drop(stream_id)
+        await resumable_store.drop(stream_id, expected=buf)
     else:
         buf.mark_delivered()
     print(f"📦 [响应缓冲] {stream_id}（{id_src}）：非流式完整回复已落缓冲（HTTP {buf.status_code}）。")
@@ -293,14 +307,14 @@ async def resumable_poll(stream_id: str, fastapi_request: Request,
                          limit: int = Query(200),
                          wait: float = Query(0.0)):
     buf = await resumable_store.get(stream_id)
-    if buf is None:
+    if buf is not None and wait > 0 and not buf.done:
+        await buf.wait_for(max(0, from_) if buf.kind != "json" else 0, min(wait, 25.0))
+    if buf is None or buf.status == "cancelled":
         return JSONResponse(
             status_code=404,
             content=create_openai_error_response(
                 404, f"未找到响应缓冲 {stream_id}（可能已过期被清理）。", "not_found"))
     limit = max(1, min(limit, 500))
-    if wait > 0 and not buf.done:
-        await buf.wait_for(max(0, from_) if buf.kind != "json" else 0, min(wait, 25.0))
     if buf.kind == "json":
         done = buf.done
         resp_body = {

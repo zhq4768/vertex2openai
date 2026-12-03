@@ -65,7 +65,7 @@ from call_tracker import (
     _chunk_has_model_token,
     CallTraceTracker,
 )
-from resumable import DONE_FRAME, is_real_output_frame
+from resumable import DONE_FRAME, DetachedRequest, is_real_output_frame
 from tag_stop import TagStop
 from synthetic_wrapper import (
     _BUILTIN_SEARCH_NAMES,
@@ -1422,6 +1422,8 @@ async def execute_unified_completion(
     """
     eff_primary = (forced_target.get("channel") if isinstance(forced_target, dict) else None) or primary_channel
     tracker = CallTraceTracker(request_obj, eff_primary)
+    if isinstance(fastapi_request, DetachedRequest):
+        fastapi_request.bind_live_request(tracker.req_id)
 
     def _touch_meta(**kw: Any) -> None:
         if result_meta is not None:
@@ -1592,6 +1594,10 @@ async def execute_unified_completion(
 
     if any(t["channel"] == "express" for t in base_targets):
         _, _, init_err_resp = await _get_express_ctx()
+        if tracker.is_live_aborted():
+            tracker.finalize_cancelled(by_console=True)
+            return JSONResponse(status_code=499, content=create_openai_error_response(
+                499, "控制台已中止请求。", "client_closed_request"))
         if init_err_resp is not None:
             tracker.finalize_error(getattr(init_err_resp, "status_code", 400), "请求参数校验失败", preflight=True)
             return init_err_resp
@@ -1729,7 +1735,7 @@ async def execute_unified_completion(
                 for attempt in range(max_retries + 1):
                     if await _client_gone():
                         print(f"ℹ️ [客户端断开] 流式请求前检测到客户端已断开，停止调用模型 {request_obj.model}。")
-                        tracker.finalize_cancelled(partial_output=any_output_yielded)
+                        tracker.finalize_cancelled(partial_output=any_output_yielded, by_console=tracker.is_live_aborted())
                         return
 
                     target = _pick_next_target()
