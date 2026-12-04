@@ -22,11 +22,14 @@ from runtime_state import app_state
 MAX_AUTOMATIC_RETRY_WAIT = 300
 
 
-def exponential_retry_delay(interval: float, attempt: int) -> float:
-    """按重试序号翻倍，使用非负抖动且不超过自动退避上限。"""
-    ceiling = max(interval, 120)
-    base = min(interval * 2 ** attempt, ceiling)
-    return base + random.uniform(0, min(base / 4, ceiling - base)) if attempt else base
+def exponential_retry_delay(interval: float, attempt: int, *, multiplier: float = 2,
+                            ceiling: Optional[float] = None) -> float:
+    """按重试序号增长，正向抖动也受上限约束。倍率为 1 时固定等待。"""
+    limit = max(interval, 120) if ceiling is None else ceiling
+    base = min(interval * multiplier ** attempt, limit)
+    if not attempt or multiplier == 1:
+        return base
+    return base + random.uniform(0, min(base / 4, limit - base))
 
 
 def get_retry_settings() -> tuple[int, float]:

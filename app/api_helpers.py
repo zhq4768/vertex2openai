@@ -1638,6 +1638,8 @@ async def execute_unified_completion(
             return False
 
     max_retries, backoff_sec = get_retry_settings()
+    backoff_multiplier = app_state.get_generation_timing("retry_backoff_multiplier")
+    backoff_ceiling = app_state.get_generation_timing("retry_backoff_ceiling_seconds")
     if disable_retries:
         max_retries = 0
     is_image_request = mc.get_profile(request_obj.model)["is_image"]
@@ -1678,7 +1680,9 @@ async def execute_unified_completion(
                 print(f"⏳ [自动重试] HTTP {err_code} · 上游要求等待 {upstream_retry_after:.1f}s，"
                       f"超过自动等待上限 {MAX_AUTOMATIC_RETRY_WAIT}s，结束本轮请求。")
                 return None
-            delay = exponential_retry_delay(base_sec, congestion_retries)
+            delay = exponential_retry_delay(
+                base_sec, congestion_retries, multiplier=backoff_multiplier, ceiling=backoff_ceiling,
+            )
             congestion_retries += 1
             return max(round(delay, 2), upstream_retry_after or 0)
 

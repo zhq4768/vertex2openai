@@ -675,7 +675,15 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
         async def skip_wait(_):
             await real_sleep(0)
 
-        for stream, fake_stream in [(True, False), (True, True), (False, False)]:
+        defaults = [10, 20, 40, 80, 120]
+        for stream, fake_stream, timings, expected_waits in [
+            (True, False, {}, defaults),
+            (True, True, {}, defaults),
+            (False, False, {}, defaults),
+            (True, False, {"retry_backoff_multiplier": 1.5, "retry_backoff_ceiling_seconds": 25},
+             [10, 15, 22.5, 25, 25]),
+            (False, False, {"retry_backoff_multiplier": 1, "retry_backoff_ceiling_seconds": 6}, [6] * 5),
+        ]:
             waits = []
             credentials = []
             note_failure = api_helpers.CallTraceTracker.note_attempt_failure
@@ -685,18 +693,20 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
                 credentials.append(target["key_record"]["index"])
                 return note_failure(tracker, target, status, wait_sec)
 
-            with self.subTest(stream=stream, fake_stream=fake_stream), \
+            with self.subTest(stream=stream, fake_stream=fake_stream, timings=timings), \
                  patch.object(asyncio, "sleep", new=skip_wait), \
                  patch.object(api_helpers.CallTraceTracker, "note_attempt_failure", new=record_wait), \
-                 patch("error_utils.random.uniform", return_value=0):
+                 patch("error_utils.random.uniform", return_value=0) as jitter:
                 calls, output = await self.run_stream(
                     [[failure] for failure in failures] + [[self.sdk_chunk("recovered", "STOP")]],
-                    stream=stream, fake_stream=fake_stream, retry_settings=(5, 10), key_count=5,
+                    stream=stream, fake_stream=fake_stream, retry_settings=(5, 10), key_count=5, timings=timings,
                 )
-            self.assertEqual(waits, [10, 20, 40, 80, 120])
-            self.assertEqual(credentials, [0, 1, 2, 3, 4])
-            self.assertEqual(calls, 6)
-            self.assertIn("recovered", output)
+                if timings.get("retry_backoff_multiplier") == 1:
+                    jitter.assert_not_called()
+                self.assertEqual(waits, expected_waits)
+                self.assertEqual(credentials, [0, 1, 2, 3, 4])
+                self.assertEqual(calls, 6)
+                self.assertIn("recovered", output)
 
     async def test_congestion_retry_respects_longest_upstream_hint_and_stops_at_wait_limit(self):
         import httpx
@@ -718,6 +728,7 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
             calls, output = await self.run_stream(
                 [[limited("3", "1s")], [limited("18", "75s")], [limited("301", "20s")]],
                 retry_settings=(5, 10), key_count=5,
+                timings={"retry_backoff_ceiling_seconds": 20},
             )
         self.assertEqual(calls, 3)
         self.assertEqual(sum(waited), 85)
@@ -1415,8 +1426,11 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("renderContinuationDetails", js.text)
                     key = "express_stream_timeout_minutes"
                     route = "/api/settings"
-                    self.assertEqual((await client.get(route)).json()[key], 10)
-                    self.assertEqual((await client.get(route)).json()["express_stream_idle_seconds"], 0)
+                    defaults = (await client.get(route)).json()
+                    self.assertEqual(defaults[key], 10)
+                    self.assertEqual(defaults["express_stream_idle_seconds"], 0)
+                    self.assertEqual(defaults["retry_backoff_multiplier"], 2)
+                    self.assertEqual(defaults["retry_backoff_ceiling_seconds"], 120)
                     updated = await client.post(route, json={key: 20})
                     self.assertEqual(updated.status_code, 200)
                     self.assertEqual(updated.json()[key], 20)

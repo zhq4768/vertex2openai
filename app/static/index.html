@@ -1079,8 +1079,16 @@
                       <label class="field-label" for="retry_backoff_seconds">常规首次退避（秒）</label>
                       <input id="retry_backoff_seconds" type="number" inputmode="decimal" step="0.5" class="field-input num" oninput="onParamChange()" />
                     </div>
+                    <div class="field-group">
+                      <label class="field-label" for="retry_backoff_multiplier">常规退避增长倍率</label>
+                      <input id="retry_backoff_multiplier" data-generation-timing min="1" max="10" step="any" required type="number" inputmode="decimal" class="field-input num" oninput="onParamChange()" />
+                    </div>
+                    <div class="field-group">
+                      <label class="field-label" for="retry_backoff_ceiling_seconds">常规等待上限（秒）</label>
+                      <input id="retry_backoff_ceiling_seconds" data-generation-timing min="1" max="300" step="1" required type="number" inputmode="numeric" class="field-input num" oninput="onParamChange()" />
+                    </div>
                   </div>
-                  <p class="card-sub">首包前遇到 429 / 503，从常规首次退避开始逐次翻倍，最长 120 秒。上游要求等更久时按其提示等待，超过 300 秒则结束本轮。</p>
+                  <p class="card-sub">首包前遇到 429 / 503，按倍率增长至等待上限。倍率设为 1 时固定等待。上游要求等更久时按其提示等待，超过 300 秒则结束本轮。</p>
                   <div class="form-grid-2" style="margin-bottom:12px;">
                     <div class="field-group"><label class="field-label" for="express_resume_retry_max">Express 续传重试次数</label><input id="express_resume_retry_max" data-generation-timing min="0" max="20" step="1" required type="number" class="field-input num" oninput="onParamChange()" /></div>
                     <div class="field-group"><label class="field-label" for="express_resume_retry_seconds">Express 续传首次等待（秒）</label><input id="express_resume_retry_seconds" data-generation-timing min="0" max="300" step="1" required type="number" class="field-input num" oninput="onParamChange()" /></div>

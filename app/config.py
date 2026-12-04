@@ -84,6 +84,8 @@ DEFAULT_SETTINGS = {
     # 重试（全局）
     "retry_max": 10,
     "retry_backoff_seconds": 5,
+    "retry_backoff_multiplier": 2,
+    "retry_backoff_ceiling_seconds": 120,
     "express_resume_retry_max": 3,
     "express_resume_retry_seconds": 10,
     "express_text_segment_tokens": 32768,
@@ -115,6 +117,8 @@ DEFAULT_SETTINGS = {
 }
 
 GENERATION_TIMING_RANGES = {
+    "retry_backoff_multiplier": (1, 10, True),
+    "retry_backoff_ceiling_seconds": (1, 300, False),
     "express_resume_retry_max": (0, 20, False),
     "express_resume_retry_seconds": (0, 300, False),
     "express_text_segment_tokens": (1024, 65536, False),
