@@ -479,9 +479,23 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
 
         hint = {"details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "49s"}]}
         error = SimpleNamespace(response=httpx.Response(429, headers={"Retry-After": "12"}), details=hint)
-        with patch("express_resume.random.uniform", return_value=0):
+        with patch("error_utils.random.uniform", return_value=0):
             self.assertEqual([_retry_delay(SimpleNamespace(), 10, n) for n in range(6)], [10, 20, 40, 80, 120, 120])
             self.assertEqual(_retry_delay(error, 10, 2), 49)
+
+    def test_regular_retry_after_accepts_http_date_and_ignores_invalid_hint(self):
+        from datetime import datetime, timedelta, timezone
+        from email.utils import format_datetime
+        from error_utils import extract_retry_after_seconds
+
+        now = datetime(2026, 12, 5, tzinfo=timezone.utc)
+        retry_at = format_datetime(now + timedelta(seconds=45), usegmt=True)
+        with patch("error_utils.datetime", wraps=datetime) as clock:
+            clock.now.return_value = now
+            error = SimpleNamespace(headers={"Retry-After": retry_at})
+            self.assertEqual(extract_retry_after_seconds(error), 45)
+        error = SimpleNamespace(headers={"Retry-After": "invalid"}, details={"retryDelay": "75s"})
+        self.assertEqual(extract_retry_after_seconds(error), 75)
 
     async def test_express_wire_sends_mixed_tools_and_replays_signed_server_parts(self):
         import httpx
@@ -576,7 +590,8 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
 
     async def run_stream(self, sequences, *, output_limit=None, record_sink=None, model_settings=None,
                          timings=None, stream=True, fake_stream=False, expect_timeout_minutes=10,
-                         request_fields=None, outbound=None, expect_client_builds=None, sdk_models=None):
+                         request_fields=None, outbound=None, expect_client_builds=None, sdk_models=None,
+                         retry_settings=(1, 0), key_count=1):
         import httpx
         from fastapi import FastAPI
         import routes.chat_api as chat
@@ -591,6 +606,8 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
             async def generate_content(self, **kwargs):
                 item = sequences[self.calls][0]
                 self.calls += 1
+                if isinstance(item, Exception):
+                    raise item
                 return item
 
             async def generate_content_stream(self, **kwargs):
@@ -618,7 +635,8 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
         app.include_router(chat.router)
         app.dependency_overrides[get_api_key] = lambda: "offline-test"
         app.state.express_key_manager = SimpleNamespace(get_ordered_express_records=lambda: [
-            {"key": "fixture-key", "project_id": "fixture-project", "index": 0}
+            {"key": f"fixture-key-{index}", "project_id": "fixture-project", "index": index}
+            for index in range(key_count)
         ])
         payload = {"model": "gemini-4-argon", "stream": stream,
                    "messages": [{"role": "user", "content": "test"}]}
@@ -630,7 +648,7 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
         settings = {"fake_streaming": fake_stream, "cross_channel_fallback": False, **(timings or {})}
         spec = {"client": client, "model_to_call": payload["model"], "fallback_model": None,
                 "fallback_client_factory": None}
-        with patch.object(api_helpers, "get_retry_settings", return_value=(1, 0)), \
+        with patch.object(api_helpers, "get_retry_settings", return_value=retry_settings), \
              patch.object(api_helpers.app_state, "get_effective_settings", return_value=model_settings or {}), \
              patch.object(api_helpers.app_state, "get_setting", side_effect=lambda key, default=None: settings.get(key, default)), \
              patch.object(chat, "resumable_enabled", return_value=True), \
@@ -646,6 +664,64 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
             [expect_timeout_minutes] * (models.calls if expect_client_builds is None else expect_client_builds),
         )
         return models.calls, response.text
+
+    async def test_congestion_retries_back_off_for_each_credential_in_all_express_modes(self):
+        from google.genai.errors import ClientError, ServerError
+
+        failures = [ClientError(429, {"status": "RESOURCE_EXHAUSTED", "message": "fixture"}) for _ in range(5)]
+        failures[2] = ServerError(503, {"status": "UNAVAILABLE", "message": "fixture"})
+        real_sleep = asyncio.sleep
+
+        async def skip_wait(_):
+            await real_sleep(0)
+
+        for stream, fake_stream in [(True, False), (True, True), (False, False)]:
+            waits = []
+            credentials = []
+            note_failure = api_helpers.CallTraceTracker.note_attempt_failure
+
+            def record_wait(tracker, target, status, wait_sec=None):
+                waits.append(wait_sec)
+                credentials.append(target["key_record"]["index"])
+                return note_failure(tracker, target, status, wait_sec)
+
+            with self.subTest(stream=stream, fake_stream=fake_stream), \
+                 patch.object(asyncio, "sleep", new=skip_wait), \
+                 patch.object(api_helpers.CallTraceTracker, "note_attempt_failure", new=record_wait), \
+                 patch("error_utils.random.uniform", return_value=0):
+                calls, output = await self.run_stream(
+                    [[failure] for failure in failures] + [[self.sdk_chunk("recovered", "STOP")]],
+                    stream=stream, fake_stream=fake_stream, retry_settings=(5, 10), key_count=5,
+                )
+            self.assertEqual(waits, [10, 20, 40, 80, 120])
+            self.assertEqual(credentials, [0, 1, 2, 3, 4])
+            self.assertEqual(calls, 6)
+            self.assertIn("recovered", output)
+
+    async def test_congestion_retry_respects_longest_upstream_hint_and_stops_at_wait_limit(self):
+        import httpx
+        from google.genai.errors import ClientError
+
+        def limited(header, retry_info):
+            return ClientError(429, {"error": {"status": "RESOURCE_EXHAUSTED", "message": "fixture", "details": [
+                {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": retry_info},
+            ]}}, response=httpx.Response(429, headers={"Retry-After": header}))
+
+        real_sleep = asyncio.sleep
+        waited = []
+
+        async def skip_wait(seconds):
+            waited.append(seconds)
+            await real_sleep(0)
+
+        with patch.object(asyncio, "sleep", new=skip_wait), patch("error_utils.random.uniform", return_value=0):
+            calls, output = await self.run_stream(
+                [[limited("3", "1s")], [limited("18", "75s")], [limited("301", "20s")]],
+                retry_settings=(5, 10), key_count=5,
+            )
+        self.assertEqual(calls, 3)
+        self.assertEqual(sum(waited), 85)
+        self.assertIn('"code": 429', output)
 
     async def test_each_express_mode_reads_its_own_saved_deadline(self):
         timings = {

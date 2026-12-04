@@ -6,7 +6,11 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import json
+import math
+import random
 import re
 from typing import Any, Dict, Optional
 
@@ -14,6 +18,15 @@ import httpx
 
 import config as app_config
 from runtime_state import app_state
+
+MAX_AUTOMATIC_RETRY_WAIT = 300
+
+
+def exponential_retry_delay(interval: float, attempt: int) -> float:
+    """按重试序号翻倍，使用非负抖动且不超过自动退避上限。"""
+    ceiling = max(interval, 120)
+    base = min(interval * 2 ** attempt, ceiling)
+    return base + random.uniform(0, min(base / 4, ceiling - base)) if attempt else base
 
 
 def get_retry_settings() -> tuple[int, float]:
@@ -202,18 +215,25 @@ def extract_upstream_error(e: Exception) -> tuple[int, str]:
 
 
 def extract_retry_after_seconds(err: Any, msg: str = "") -> Optional[float]:
-    """从上游 429 / 503 异常响应头或 RetryInfo 中提取 Google 明确返回的短建议秒数。"""
+    """取上游 Retry-After 与 RetryInfo 中最晚的建议重试时间。"""
+    delays = []
     resp = getattr(err, "response", None)
-    headers = getattr(resp, "headers", None) if resp is not None else getattr(err, "headers", None)
+    headers = getattr(resp, "headers", None) or getattr(err, "headers", None)
     if headers and hasattr(headers, "get"):
         ra = headers.get("retry-after") or headers.get("Retry-After")
         if ra is not None:
             try:
-                val = float(str(ra).strip())
-                if 0 < val <= 60:
-                    return val
+                seconds = float(str(ra).strip())
             except (TypeError, ValueError):
-                pass
+                try:
+                    retry_at = parsedate_to_datetime(ra)
+                    if retry_at.tzinfo is None:
+                        retry_at = retry_at.replace(tzinfo=timezone.utc)
+                    seconds = max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+                except (TypeError, ValueError, OverflowError):
+                    seconds = -1.0
+            if math.isfinite(seconds) and seconds >= 0:
+                delays.append(seconds)
 
     raw_pool = f"{msg} {getattr(err, 'details', '')} {err}"
     for pat in (
@@ -221,15 +241,11 @@ def extract_retry_after_seconds(err: Any, msg: str = "") -> Optional[float]:
         r"'retryDelay'\s*:\s*'(\d+(?:\.\d+)?)s'",
         r"retry\s+in\s+(\d+(?:\.\d+)?)\s*(?:s|sec|seconds)\b",
     ):
-        m = re.search(pat, raw_pool, re.IGNORECASE)
-        if m:
-            try:
-                val = float(m.group(1))
-                if 0 < val <= 60:
-                    return val
-            except (TypeError, ValueError):
-                pass
-    return None
+        for match in re.finditer(pat, raw_pool, re.IGNORECASE):
+            seconds = float(match.group(1))
+            if math.isfinite(seconds):
+                delays.append(seconds)
+    return max(delays, default=None)
 
 
 def _describe_empty_gemini_response(response_obj: Any, model_to_call: str) -> str:

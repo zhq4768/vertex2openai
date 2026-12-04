@@ -7,13 +7,13 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from hashlib import sha256
 import json
-import random
 import time
 from uuid import uuid4
 
 import httpx
 from google.genai import types
 from google.genai.errors import APIError
+from error_utils import MAX_AUTOMATIC_RETRY_WAIT, exponential_retry_delay
 
 try:
     from aiohttp import ClientConnectionError
@@ -269,9 +269,7 @@ async def log_stream_response(response):
 
 
 def _retry_delay(error, interval, attempt=0):
-    ceiling = max(interval, 120)
-    base = min(interval * 2 ** attempt, ceiling)
-    delay = base + random.uniform(0, min(base / 4, ceiling - base)) if attempt else base
+    delay = exponential_retry_delay(interval, attempt)
     response = getattr(error, "response", None)
     headers = getattr(response, "headers", None) or getattr(error, "headers", None)
     raw = headers.get("Retry-After") if headers else None
@@ -283,7 +281,7 @@ def _retry_delay(error, interval, attempt=0):
                 seconds = (parsedate_to_datetime(raw) - datetime.now(timezone.utc)).total_seconds()
             except (TypeError, ValueError, OverflowError):
                 return None
-        if not float("-inf") < seconds <= 300:
+        if not float("-inf") < seconds <= MAX_AUTOMATIC_RETRY_WAIT:
             return None
         delay = max(delay, seconds)
     # When Google supplies a structured delay, do not substitute our default.
@@ -299,7 +297,7 @@ def _retry_delay(error, interval, attempt=0):
                 seconds = float(value.removesuffix("s"))
             except ValueError:
                 return None
-            if not value.endswith("s") or not 0 <= seconds <= 300:
+            if not value.endswith("s") or not 0 <= seconds <= MAX_AUTOMATIC_RETRY_WAIT:
                 return None
             delay = max(delay, seconds)
     return delay

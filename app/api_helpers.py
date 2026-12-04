@@ -39,12 +39,14 @@ from runtime_state import app_state
 from schema_validation import SchemaValidationError, validate_request_schemas
 from logger import stats, call_recorder
 from error_utils import (
+    MAX_AUTOMATIC_RETRY_WAIT,
     get_retry_settings,
     _mask_key_short,
     create_openai_error_response,
     _diagnose_express_error,
     extract_upstream_error,
     _redact_continuation_tokens,
+    exponential_retry_delay,
     extract_retry_after_seconds,
     _describe_empty_gemini_response,
     is_retryable_exception,
@@ -1659,30 +1661,29 @@ async def execute_unified_completion(
             **extra,
         )
     tried_target_ids_in_cycle: set[str] = set()
+    congestion_retries = 0
 
     def _compute_smart_retry_wait(
         base_sec: float,
         target_cur: dict,
         target_nxt: dict,
+        err_code: int,
         upstream_retry_after: Optional[float] = None,
-    ) -> float:
-        """两档退避等待策略（适配快速模式公共池高频 429）：
-        - 情况 A：切换到本轮周期内尚未试过的另一把可用凭证时，仅等 0.3~0.6s 立即换号敲门；
-        - 情况 B：单凭证原地重试，或所有可用凭证已试满一整轮准备进入下一轮敲门时，
-          清空本轮已试集合，并按控制台 retry_backoff_seconds（施加 0.8~1.2 随机抖动）退避等待
-          （若上游明确给出了更短的 Retry-After 秒数则优先参考）。
-        """
-        nonlocal tried_target_ids_in_cycle
-        if target_cur:
-            tried_target_ids_in_cycle.add(target_cur["id"])
+    ) -> Optional[float]:
+        """限流与服务不可用按连续失败退避，其他失败沿用凭证轮换间隔。"""
+        nonlocal congestion_retries
+        tried_target_ids_in_cycle.add(target_cur["id"])
+        if err_code in (429, 503):
+            if upstream_retry_after is not None and upstream_retry_after > MAX_AUTOMATIC_RETRY_WAIT:
+                print(f"⏳ [自动重试] HTTP {err_code} · 上游要求等待 {upstream_retry_after:.1f}s，"
+                      f"超过自动等待上限 {MAX_AUTOMATIC_RETRY_WAIT}s，结束本轮请求。")
+                return None
+            delay = exponential_retry_delay(base_sec, congestion_retries)
+            congestion_retries += 1
+            return max(round(delay, 2), upstream_retry_after or 0)
 
-        switching_to_fresh_target = bool(
-            target_nxt
-            and target_cur
-            and target_nxt["id"] != target_cur["id"]
-            and target_nxt["id"] not in tried_target_ids_in_cycle
-        )
-        if switching_to_fresh_target:
+        congestion_retries = 0
+        if target_nxt["id"] not in tried_target_ids_in_cycle:
             return round(random.uniform(0.30, 0.60), 2)
 
         # 所有存活凭证均已轮试完一圈（或仅配置了单个凭证）：重置本轮集合，执行完整周期退避
@@ -2726,15 +2727,15 @@ async def execute_unified_completion(
                             and next_target is not None
                             and (is_retryable or is_auth_or_billing)
                         )
-                        if can_retry:
+                        wait_target = _compute_smart_retry_wait(
+                            backoff_sec, target, next_target, err_code, err_retry_after
+                        ) if can_retry else None
+                        if wait_target is not None:
                             if await _client_gone():
                                 print(f"ℹ️ [客户端断开] 重试前检测到客户端已断开，停止调用模型 {request_obj.model}。")
                                 tracker.finalize_cancelled(partial_output=False)
                                 return
                             stats.add_retry()
-                            wait_target = _compute_smart_retry_wait(
-                                backoff_sec, target, next_target, err_retry_after
-                            )
                             tracker.note_attempt_failure(target, err_code, wait_sec=wait_target)
                             print(
                                 f"⚠️ [自动重试] 流式模型={request_obj.model} | 凭证 [{target['label']}] 失败 (HTTP {err_code}) | "
@@ -3023,7 +3024,10 @@ async def execute_unified_completion(
                 and next_target is not None
                 and (is_retryable or is_auth_or_billing)
             )
-            if can_retry:
+            wait_target = _compute_smart_retry_wait(
+                backoff_sec, target, next_target, err_code, err_retry_after
+            ) if can_retry else None
+            if wait_target is not None:
                 if await _client_gone():
                     tracker.finalize_cancelled(partial_output=False, by_console=tracker.is_live_aborted())
                     return JSONResponse(
@@ -3031,9 +3035,6 @@ async def execute_unified_completion(
                         content=create_openai_error_response(499, "客户端已断开连接，请求已取消。", "client_closed_request"),
                     )
                 stats.add_retry()
-                wait_target = _compute_smart_retry_wait(
-                    backoff_sec, target, next_target, err_retry_after
-                )
                 tracker.note_attempt_failure(target, err_code, wait_sec=wait_target)
                 print(
                     f"⚠️ [自动重试] 非流式模型={request_obj.model} | 凭证 [{target['label']}] 失败 (HTTP {err_code}) | "
