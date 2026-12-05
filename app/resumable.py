@@ -65,6 +65,14 @@ def _sse_payload(data: str) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def _visible_text(payload: dict, field: str) -> str:
+    for choice in payload.get("choices") or []:
+        if choice.get("index", 0) == 0:
+            content = (choice.get(field) or {}).get("content")
+            return content if isinstance(content, str) else ""
+    return ""
+
+
 def _stream_error(payload: dict) -> Optional[str]:
     error = payload.get("error")
     if error:
@@ -132,6 +140,7 @@ class ResumableBuffer:
         self.byte_size: int = 0
         self.readers = 0
         self.last_reader_left_at: Optional[float] = None
+        self.keep_on_disconnect = False
         self._cond = asyncio.Condition()
 
     async def append(self, frame: str, payload: Optional[dict] = None) -> int:
@@ -159,6 +168,8 @@ class ResumableBuffer:
             self.error = error
             if payload is not None:
                 self.payload = payload
+                if self.kind == "json" and status == "done" and isinstance(payload, dict):
+                    self.content_chars = len(_visible_text(payload, "message"))
                 try:
                     self.byte_size = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
                 except Exception:
@@ -181,21 +192,16 @@ class ResumableBuffer:
         return self.events[start:start + max(1, limit)]
 
     def visible_reply_page(self, start: int, limit: int) -> dict:
-        frames = self.snapshot(start, limit)
-        text = []
-        for frame in frames:
-            payload = _sse_payload(_sse_data(frame))
-            if _stream_error(payload):
-                continue
-            for choice in payload.get("choices") or []:
-                if choice.get("index", 0) != 0:
-                    continue
-                content = (choice.get("delta") or {}).get("content")
-                if isinstance(content, str):
-                    text.append(content)
-        end = start + len(frames)
+        if self.kind == "json":
+            text = _visible_text(self.payload, "message") if start == 0 and self.content_chars else ""
+            end = max(start, int(self.done))
+        else:
+            frames = self.snapshot(start, limit)
+            payloads = (_sse_payload(_sse_data(frame)) for frame in frames)
+            text = "".join(_visible_text(payload, "delta") for payload in payloads if not _stream_error(payload))
+            end = start + len(frames)
         return {
-            "text": "".join(text),
+            "text": text,
             "next": end,
             "done": self.done and end >= self.next_seq,
             "status": self.status,
@@ -275,6 +281,7 @@ class ResumableBuffer:
             "reasoning_chars": self.reasoning_chars,
             "tool_call_chunks": self.tool_call_chunks,
             "readers": self.readers,
+            "keep_on_disconnect": self.keep_on_disconnect,
             "created_at": self.created_at,
             "finished_at": self.finished_at,
             "age_seconds": round(time.time() - self.created_at, 1),
@@ -327,6 +334,25 @@ class ResumableStore:
                 return False
             self._cancel_pump_locked(stream_id)
             return self._buffers.pop(stream_id, None) is not None
+
+    async def keep_live_request(self, req_id: str) -> Optional[str]:
+        async with self._lock:
+            for buf in self._buffers.values():
+                if buf.live_request_id == req_id and not buf.done:
+                    buf.keep_on_disconnect = True
+                    return buf.id
+        return None
+
+    async def abandon_unread(self, buf: ResumableBuffer, *, disconnected_at: Optional[float] = None) -> bool:
+        async with self._lock:
+            if (self._buffers.get(buf.id) is not buf or buf.keep_on_disconnect or buf.readers > 0
+                    or buf.done or buf.has_model_output):
+                return False
+            if disconnected_at is not None and buf.last_reader_left_at != disconnected_at:
+                return False
+            self._cancel_pump_locked(buf.id)
+            self._buffers.pop(buf.id)
+            return True
 
     async def cancel_live_request(self, req_id: str) -> bool:
         async with self._lock:
@@ -530,12 +556,8 @@ async def pump_stream(buf: ResumableBuffer, body_iterator: AsyncIterator[Any]) -
 async def _cancel_if_abandoned(buf: ResumableBuffer, disconnected_at: float) -> None:
     try:
         await asyncio.sleep(app_state.get_generation_timing("resumable_disconnect_grace_seconds"))
-        async with resumable_store._lock:
-            if (resumable_store._buffers.get(buf.id) is buf and buf.last_reader_left_at == disconnected_at
-                    and buf.readers == 0 and not buf.done and not buf.has_model_output):
-                print(f"🛑 [客户端取消] {buf.id} 前端已断开且尚未产出内容，终止后台上游请求与重试。")
-                resumable_store._cancel_pump_locked(buf.id)
-                resumable_store._buffers.pop(buf.id, None)
+        if await resumable_store.abandon_unread(buf, disconnected_at=disconnected_at):
+            print(f"🛑 [客户端取消] {buf.id} 前端已断开且尚未产出内容，终止后台上游请求与重试。")
     except asyncio.CancelledError:
         pass
     except Exception:
@@ -595,7 +617,7 @@ async def sse_from_buffer(
         buf.readers = max(0, buf.readers - 1)
         if buf.readers == 0:
             buf.last_reader_left_at = time.time()
-            if not buf.done and not buf.has_model_output:
+            if not buf.done and not buf.has_model_output and not buf.keep_on_disconnect:
                 asyncio.create_task(_cancel_if_abandoned(buf, buf.last_reader_left_at))
 
     if delivered_done and buf.status == "done":

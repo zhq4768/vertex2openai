@@ -2984,6 +2984,7 @@ dialog.native-modal[open]::backdrop {
 .reply-recovery form, .reply-recovery .modal-desc { margin-block: var(--space-3); }
 .reply-recovery-input { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-2); }
 .reply-recovery textarea { field-sizing: fixed; block-size: clamp(8rem, 32dvh, 20rem); }
+.reply-buffer-id { cursor: copy; max-inline-size: 100%; white-space: normal; overflow-wrap: anywhere; }
 
 /* Mobile Theme Popover */
 .mobile-popover {

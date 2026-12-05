@@ -61,7 +61,7 @@ class BufferTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((await client.get("/api/reply-buffers/req-target")).status_code, 401)
                     client.cookies.set(admin.AUTH_COOKIE, token)
                     listing = (await client.get("/api/reply-buffers")).json()["buffers"]
-                    self.assertEqual({buf["id"] for buf in listing}, {"req-target", "req-other"})
+                    self.assertEqual({buf["id"] for buf in listing}, {"req-target", "req-other", "req-json"})
                     live = (await client.get("/api/live")).json()["active"]
                     self.assertEqual(live[0]["reply_buffer"]["id"], "req-target")
                     self.assertNotIn("reply_buffer", live[1])
@@ -193,6 +193,7 @@ class BufferTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("old reply", await asyncio.wait_for(anext(reader), 1))
             self.assertEqual(len(request_ids), 1)
 
+            await admin.keep_live_request_api(request_ids[0], _auth=True)
             stop = await admin.abort_live_request_api(request_ids[0], _auth=True)
             self.assertEqual(stop.status_code, 200)
             self.assertIsNone(await store.get(stream_id))
@@ -205,6 +206,89 @@ class BufferTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(request_ids), 2)
             await asyncio.wait_for(old_closed.wait(), 1)
             self.assertIn("new reply", "".join([chunk async for chunk in reroll.body_iterator]))
+
+    async def test_console_keep_running_retains_only_the_selected_stream_before_first_output(self):
+        from fastapi.responses import StreamingResponse
+        import resumable
+        from routes import admin_api as admin, chat_api as chat
+
+        store = resumable.ResumableStore()
+        release = asyncio.Event()
+        discarded = asyncio.Event()
+        completion = OpenAIRequest(model="gemini-4-carbon", stream=True, messages=[])
+
+        async def upstream(_, detached):
+            req_id = detached.headers["x-request-id"]
+            detached.bind_live_request(req_id)
+
+            async def body():
+                try:
+                    await release.wait()
+                    yield event({"content": "background reply"})
+                    yield DONE_FRAME
+                finally:
+                    if req_id == "ordinary":
+                        discarded.set()
+
+            return StreamingResponse(body())
+
+        with patch.object(chat, "_call_upstream", side_effect=upstream), \
+             patch.object(chat, "resumable_store", store), \
+             patch.object(resumable, "resumable_store", store), \
+             patch.object(admin, "resumable_store", store), \
+             patch.object(resumable.app_state, "get_generation_timing", return_value=0):
+            kept = await chat._resumable_stream(request([(b"x-request-id", b"keep")]), completion, "offline")
+            other = await chat._resumable_stream(request([(b"x-request-id", b"ordinary")]), completion, "offline")
+            keep_id = kept.headers["x-resume-id"]
+            for response in (kept, other):
+                await anext(response.body_iterator)
+                await response.body_iterator.aclose()
+            self.assertEqual(await admin.keep_live_request_api("keep", _auth=True), {"id": keep_id})
+            await asyncio.wait_for(discarded.wait(), 1)
+            self.assertIsNone(await store.get(other.headers["x-resume-id"]))
+            buf = await store.get(keep_id)
+            self.assertFalse(buf.done)
+            self.assertEqual(buf.readers, 0)
+            release.set()
+            await buf.wait_for(10, 1)
+            self.assertEqual(buf.visible_reply_page(0, 500)["text"], "background reply")
+            self.assertFalse(buf.fully_delivered)
+
+    async def test_console_keep_running_preserves_unary_reply_after_client_disconnect(self):
+        from fastapi.responses import JSONResponse
+        from resumable import ResumableStore
+        from routes import admin_api as admin, chat_api as chat
+
+        store = ResumableStore()
+        bound = asyncio.Event()
+        release = asyncio.Event()
+        completion = OpenAIRequest(model="gemini-4-carbon", stream=False, messages=[])
+
+        async def disconnected():
+            return True
+
+        async def upstream(_, detached):
+            detached.bind_live_request("keep-unary")
+            bound.set()
+            await release.wait()
+            self.assertFalse(await detached.is_disconnected())
+            return JSONResponse({"choices": [{"message": {"content": "unary reply", "reasoning_content": "hidden"}}]})
+
+        with patch.object(chat, "_call_upstream", side_effect=upstream), \
+             patch.object(chat, "_json_wait_seconds", return_value=5), \
+             patch.object(chat, "resumable_store", store), patch.object(admin, "resumable_store", store):
+            client = SimpleNamespace(headers={}, is_disconnected=disconnected)
+            waiter = asyncio.create_task(chat._resumable_json(client, completion, "offline"))
+            await asyncio.wait_for(bound.wait(), 1)
+            result = await admin.keep_live_request_api("keep-unary", _auth=True)
+            self.assertEqual((await asyncio.wait_for(waiter, 2)).status_code, 499)
+            buf = await store.get(result["id"])
+            self.assertFalse(buf.done)
+            release.set()
+            page = await admin.get_reply_buffer_api(buf.id, start=0, wait=1, _auth=True)
+            self.assertEqual(json.loads(page.body)["text"], "unary reply")
+            self.assertEqual(buf.content_chars, len("unary reply"))
+            self.assertFalse(buf.fully_delivered)
 
     async def test_console_stop_aborts_unary_waiters_without_dropping_reroll(self):
         from fastapi.responses import JSONResponse

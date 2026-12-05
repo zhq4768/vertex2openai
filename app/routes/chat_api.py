@@ -207,8 +207,7 @@ async def _resumable_json(fastapi_request: Request, request_obj: OpenAIRequest, 
             if buf.status == "cancelled":
                 return _console_cancelled_response()
             if await fastapi_request.is_disconnected():
-                if buf.readers <= 0 and not buf.done:
-                    await resumable_store.drop(stream_id, expected=buf)
+                await resumable_store.abandon_unread(buf)
                 return JSONResponse(
                     status_code=499,
                     content=create_openai_error_response(499, "客户端已断开连接，请求已取消。", "client_closed_request"),
@@ -262,9 +261,8 @@ async def _resumable_json(fastapi_request: Request, request_obj: OpenAIRequest, 
         if buf.status == "cancelled":
             return _console_cancelled_response()
         if await fastapi_request.is_disconnected():
-            print(f"🛑 [客户端取消] {stream_id} 非流式请求期间客户端主动断开，正在终止上游任务。")
-            if buf.readers <= 0 and not buf.done:
-                await resumable_store.drop(stream_id, expected=buf)
+            if await resumable_store.abandon_unread(buf):
+                print(f"🛑 [客户端取消] {stream_id} 非流式请求期间客户端主动断开，正在终止上游任务。")
             return JSONResponse(
                 status_code=499,
                 content=create_openai_error_response(499, "客户端已断开连接，请求已取消。", "client_closed_request"),

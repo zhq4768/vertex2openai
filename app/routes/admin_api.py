@@ -244,11 +244,12 @@ async def get_live_requests_api(_auth: bool = Depends(require_auth)):
     items = live_tracker.snapshot()
     if items:
         buffers = {buf["live_request_id"]: buf for buf in await resumable_store.list_meta()
-                   if buf["kind"] == "stream" and buf["live_request_id"] and buf["status"] != "cancelled"}
+                   if buf["live_request_id"] and buf["status"] != "cancelled"}
         for item in items:
             buf = buffers.get(item["req_id"])
             if buf is not None:
-                item["reply_buffer"] = {"id": buf["id"], "created_at": buf["created_at"]}
+                item["reply_buffer"] = {"id": buf["id"], "created_at": buf["created_at"],
+                                        "keep_on_disconnect": buf["keep_on_disconnect"], "done": buf["done"]}
     return JSONResponse(content={"active": items, "count": len(items)})
 
 
@@ -257,7 +258,7 @@ async def get_reply_buffers_api(_auth: bool = Depends(require_auth)):
     fields = ("id", "model", "status", "created_at", "content_chars")
     items = [{field: buf[field] for field in fields}
              for buf in await resumable_store.list_meta()
-             if buf["kind"] == "stream" and buf["status"] != "cancelled"]
+             if buf["status"] != "cancelled"]
     return JSONResponse({"buffers": items}, headers={"Cache-Control": "no-store"})
 
 
@@ -271,14 +272,22 @@ async def get_reply_buffer_api(
 ):
     headers = {"Cache-Control": "no-store"}
     buf = await resumable_store.get(stream_id, touch=False)
-    if buf is None or buf.status == "cancelled" or buf.kind != "stream":
-        raise HTTPException(404, "此流式缓冲已清理或不存在。", headers=headers)
+    if buf is None or buf.status == "cancelled":
+        raise HTTPException(404, "此缓冲已清理或不存在。", headers=headers)
     if created_at is not None and created_at != buf.created_at:
         raise HTTPException(409, "此 ID 已对应另一条回复，请重新选择缓冲。", headers=headers)
     await buf.wait_for(start, wait)
     if await resumable_store.get(stream_id, touch=False) is not buf or buf.status == "cancelled":
         raise HTTPException(404, "此缓冲已离开内存。", headers=headers)
     return JSONResponse(buf.visible_reply_page(start, 500), headers=headers)
+
+
+@router.post("/api/live/{req_id}/keep-running")
+async def keep_live_request_api(req_id: str, _auth: bool = Depends(require_auth)):
+    stream_id = await resumable_store.keep_live_request(req_id)
+    if stream_id is None:
+        raise HTTPException(404, "此请求已结束或没有可继续运行的缓冲。")
+    return {"id": stream_id}
 
 
 @router.post("/api/live/{req_id}/abort")

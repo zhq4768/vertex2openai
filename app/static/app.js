@@ -1164,12 +1164,19 @@
         ? `<span class="num secondary-note">总耗时 ${Number(it.elapsed_sec || 0).toFixed(1)}s</span>
            <span class="pill num" title="30 秒内若有新请求会立即切换，无新请求将自动收起">${Number(it.linger_remain || 30)}s 后收起</span>`
         : `<span class="num secondary-note">已耗时 ${Number(it.elapsed_sec || 0).toFixed(1)}s</span>
-           <button type="button" class="btn btn-danger-soft btn-sm" ${it.aborted ? "disabled" : ""} onclick="abortLiveReq('${escHtml(it.req_id)}')">
+           <button type="button" class="btn btn-danger-soft btn-sm" ${it.aborted ? "disabled" : ""} title="停止上游生成并清除这条请求的缓冲" onclick="abortLiveReq('${escHtml(it.req_id)}')">
              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
              ${it.aborted ? "中止中…" : "中止请求"}
            </button>`;
       const reply = it.reply_buffer;
       const recoverButton = reply ? `<button type="button" class="btn btn-ghost btn-sm" data-reply-buffer="${escHtml(reply.id)}" data-created-at="${Number(reply.created_at)}">取回正文</button>` : "";
+      const bufferIdButton = reply ? `<button type="button" class="pill mono reply-buffer-id" data-copy-reply-id="${escHtml(reply.id)}" title="复制完整缓冲 ID" translate="no">${escHtml(reply.id)}</button>` : "";
+      let keepButton = "";
+      if (reply && !reply.done && !isFin && !it.aborted) {
+        keepButton = reply.keep_on_disconnect
+          ? `<span class="pill success">断开后继续已开启</span>`
+          : `<button type="button" class="btn btn-ghost btn-sm" data-keep-live="${escHtml(it.req_id)}" title="开启后可以在酒馆点停止，快速 V 会继续生成">断开后继续</button>`;
+      }
 
       return `
         <div class="${cardCls}">
@@ -1181,8 +1188,9 @@
               <span class="pill">${escHtml(credText)}</span>
               ${statusBadge}
               ${it.retries > 0 ? `<span class="pill warning">重试 ×${it.retries}</span>` : ""}
+              ${bufferIdButton}
             </div>
-            <div class="flex-row">${recoverButton}${rightCtrl}</div>
+            <div class="flex-row">${keepButton}${recoverButton}${rightCtrl}</div>
           </div>
           <div class="pulse-steps">
             <div class="pulse-step ${s0Cls}">
@@ -1219,6 +1227,24 @@
     }
   };
 
+  async function keepLiveRequest(button) {
+    button.disabled = true;
+    try {
+      const id = encodeURIComponent(button.dataset.keepLive);
+      const response = await apiFetch(`/api/live/${id}/keep-running`, { method: "POST" });
+      if (!response.ok) {
+        showToast("这条请求已结束或缓冲不可用。", { type: "error" });
+      } else {
+        showToast("已开启后台继续，现在可以在酒馆点停止。");
+      }
+      fetchLive();
+    } catch (err) {
+      showToast("开启失败，请检查网络连接后重试。", { type: "error" });
+    } finally {
+      button.disabled = false;
+    }
+  }
+
   const replyRecovery = $("replyRecovery");
   const replyId = $("replyRecoveryId");
   const replyRecent = $("replyRecoveryRecent");
@@ -1234,11 +1260,12 @@
       const response = await apiFetch("/api/reply-buffers", { cache: "no-store" });
       if (!response.ok) return;
       const { buffers } = await response.json();
-      const placeholder = new Option(buffers.length ? "选择回复或输入缓冲 ID" : "暂无流式缓冲，可手动输入 ID", "");
+      const placeholder = new Option(buffers.length ? "选择回复或输入缓冲 ID" : "暂无回复缓冲，可手动输入 ID", "");
       const options = buffers.map((buffer) => {
         const time = new Date(buffer.created_at * 1000).toLocaleTimeString();
         const state = { running: "生成中", done: "已结束", error: "生成中断" }[buffer.status] || "已结束";
-        const option = new Option(`${time} · ${buffer.model} · ${fmtNum(buffer.content_chars)} 字 · ${state} · ${buffer.id.slice(-8)}`, buffer.id);
+        const shortId = `${buffer.id.slice(0, 10)}…${buffer.id.slice(-4)}`;
+        const option = new Option(`${time} · ${buffer.model} · ${fmtNum(buffer.content_chars)} 字 · ${state} · ${shortId}`, buffer.id);
         option.dataset.createdAt = String(buffer.created_at);
         return option;
       });
@@ -1289,9 +1316,22 @@
   }
 
   $("openReplyRecovery").addEventListener("click", openReplyRecovery);
-  $("pulseStack").addEventListener("click", (event) => {
-    const button = event.target.closest("[data-reply-buffer]");
+  $("pulseStack").addEventListener("click", async (event) => {
+    const button = event.target.closest("[data-reply-buffer], [data-keep-live], [data-copy-reply-id]");
     if (!button) return;
+    if (button.dataset.keepLive) {
+      await keepLiveRequest(button);
+      return;
+    }
+    if (button.dataset.copyReplyId) {
+      try {
+        await navigator.clipboard.writeText(button.dataset.copyReplyId);
+        showToast("缓冲 ID 已复制");
+      } catch (err) {
+        window.prompt("复制缓冲 ID", button.dataset.copyReplyId);
+      }
+      return;
+    }
     openReplyRecovery();
     readReplyBuffer(button.dataset.replyBuffer, button.dataset.createdAt);
   });
