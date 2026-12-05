@@ -1168,6 +1168,8 @@
              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
              ${it.aborted ? "中止中…" : "中止请求"}
            </button>`;
+      const reply = it.reply_buffer;
+      const recoverButton = reply ? `<button type="button" class="btn btn-ghost btn-sm" data-reply-buffer="${escHtml(reply.id)}" data-created-at="${Number(reply.created_at)}">取回正文</button>` : "";
 
       return `
         <div class="${cardCls}">
@@ -1180,7 +1182,7 @@
               ${statusBadge}
               ${it.retries > 0 ? `<span class="pill warning">重试 ×${it.retries}</span>` : ""}
             </div>
-            <div class="flex-row">${rightCtrl}</div>
+            <div class="flex-row">${recoverButton}${rightCtrl}</div>
           </div>
           <div class="pulse-steps">
             <div class="pulse-step ${s0Cls}">
@@ -1216,6 +1218,114 @@
       showToast("发送中止信号失败，请检查网络连接后重试。", { type: "error" });
     }
   };
+
+  const replyRecovery = $("replyRecovery");
+  const replyId = $("replyRecoveryId");
+  const replyRecent = $("replyRecoveryRecent");
+  const replyText = $("replyRecoveryText");
+  const replyStatus = $("replyRecoveryStatus");
+  let replyReader;
+  let recoveredId = "";
+
+  async function openReplyRecovery() {
+    if (replyRecovery.open) return;
+    replyRecovery.showModal();
+    try {
+      const response = await apiFetch("/api/reply-buffers", { cache: "no-store" });
+      if (!response.ok) return;
+      const { buffers } = await response.json();
+      const placeholder = new Option(buffers.length ? "选择回复或输入缓冲 ID" : "暂无流式缓冲，可手动输入 ID", "");
+      const options = buffers.map((buffer) => {
+        const time = new Date(buffer.created_at * 1000).toLocaleTimeString();
+        const state = { running: "生成中", done: "已结束", error: "生成中断" }[buffer.status] || "已结束";
+        const option = new Option(`${time} · ${buffer.model} · ${fmtNum(buffer.content_chars)} 字 · ${state} · ${buffer.id.slice(-8)}`, buffer.id);
+        option.dataset.createdAt = String(buffer.created_at);
+        return option;
+      });
+      replyRecent.replaceChildren(placeholder, ...options);
+    } catch (err) {
+      replyRecent.replaceChildren(new Option("缓冲列表读取失败，可手动输入 ID", ""));
+    }
+  }
+
+  async function readReplyBuffer(id, createdAt) {
+    if (!/^(req|cid)-[a-f0-9]{32}$/.test(id)) {
+      replyStatus.textContent = "请输入完整的 req-… 或 cid-… 缓冲 ID。";
+      return;
+    }
+    replyReader?.abort();
+    const reader = new AbortController();
+    replyReader = reader;
+    recoveredId = id;
+    replyId.value = id;
+    replyText.value = "";
+    $("replyRecoveryCopy").disabled = $("replyRecoveryDownload").disabled = true;
+    replyStatus.textContent = "正在读取旧缓冲…";
+
+    let start = 0;
+    try {
+      while (!reader.signal.aborted) {
+        const params = new URLSearchParams({ start, wait: 15 });
+        if (createdAt) params.set("created_at", createdAt);
+        const response = await apiFetch(`/api/reply-buffers/${id}?${params}`, { signal: reader.signal, cache: "no-store" });
+        const page = await response.json();
+        if (!response.ok) throw new Error(page.detail || "缓冲读取失败。");
+        if (reader.signal.aborted) return;
+        createdAt = page.created_at;
+        start = page.next;
+        if (page.text) {
+          replyText.value += page.text;
+          $("replyRecoveryCopy").disabled = $("replyRecoveryDownload").disabled = false;
+        }
+        const state = page.done ? (page.status === "error" ? "生成已中断" : "读取完成") : "正在跟随生成";
+        replyStatus.textContent = `${state} · 已取回 ${fmtNum(replyText.value.length)} 字符`;
+        if (page.done) return;
+      }
+    } catch (err) {
+      if (!reader.signal.aborted) replyStatus.textContent = err.message || "缓冲读取失败。";
+    } finally {
+      if (replyReader === reader) replyReader = undefined;
+    }
+  }
+
+  $("openReplyRecovery").addEventListener("click", openReplyRecovery);
+  $("pulseStack").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-reply-buffer]");
+    if (!button) return;
+    openReplyRecovery();
+    readReplyBuffer(button.dataset.replyBuffer, button.dataset.createdAt);
+  });
+  $("replyRecoveryForm").addEventListener("submit", (event) => {
+    event.preventDefault();
+    replyRecent.value = "";
+    readReplyBuffer(replyId.value.trim());
+  });
+  replyRecent.addEventListener("change", () => {
+    if (replyRecent.value) readReplyBuffer(replyRecent.value, replyRecent.selectedOptions[0].dataset.createdAt);
+  });
+  $("replyRecoveryClose").addEventListener("click", () => replyRecovery.close());
+  replyRecovery.addEventListener("close", () => {
+    if (!replyReader) return;
+    replyReader.abort();
+    replyStatus.textContent = replyText.value ? "已停止读取。可以下载已取回的正文。" : "已停止读取。";
+  });
+  $("replyRecoveryCopy").addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(replyText.value);
+      showToast("正文已复制");
+    } catch (err) {
+      replyText.select();
+      showToast("已选中正文，请手动复制");
+    }
+  });
+  $("replyRecoveryDownload").addEventListener("click", () => {
+    const url = URL.createObjectURL(new Blob([replyText.value], { type: "text/plain;charset=utf-8" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `recovered-${recoveredId}.txt`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
 
   /* =====================================================================
      3. CHANNEL, EXPRESS KEY POOL & COOKIE

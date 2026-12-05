@@ -32,7 +32,7 @@
       if (tc && valid[saved]) tc.setAttribute("content", valid[saved]);
     })();
   </script>
-  <link rel="stylesheet" href="/static/app.css?v=20261203" />
+  <link rel="stylesheet" href="/static/app.css?v=reply-recovery" />
 </head>
 <body data-avatar-mood="idle">
   <a class="skip-link" href="#mainContent">跳至主内容</a>
@@ -164,6 +164,7 @@
               <p class="page-desc">实时观测通道健康度、隐式前缀缓存命中率与分模型性能表现（SQLite 长久留存）。</p>
             </div>
             <div class="header-controls">
+              <button type="button" class="btn btn-ghost btn-sm" id="openReplyRecovery">取回正文</button>
               <div class="segmented" role="group" aria-label="统计时间范围">
                 <button type="button" class="seg-btn active" data-range="today" aria-pressed="true" onclick="setRange('today')">今日</button>
                 <button type="button" class="seg-btn" data-range="7d" aria-pressed="false" onclick="setRange('7d')">近 7 天</button>
@@ -1417,10 +1418,35 @@
     </div>
   </dialog>
 
+  <dialog class="native-modal reply-recovery" id="replyRecovery" aria-labelledby="replyRecoveryTitle">
+    <div class="glass-card modal-card">
+      <h2 class="modal-title" id="replyRecoveryTitle">取回正文</h2>
+      <label class="field-label" for="replyRecoveryRecent">当前缓冲</label>
+      <select class="field-select" id="replyRecoveryRecent">
+        <option value="">选择回复或输入缓冲 ID</option>
+      </select>
+      <form id="replyRecoveryForm">
+        <label class="field-label" for="replyRecoveryId">缓冲 ID</label>
+        <div class="reply-recovery-input">
+          <input class="field-input mono" id="replyRecoveryId" required placeholder="req-… 或 cid-…" spellcheck="false" autocomplete="off" />
+          <button type="submit" class="btn btn-primary btn-sm">读取</button>
+        </div>
+      </form>
+      <p class="modal-desc" id="replyRecoveryStatus" role="status">运行中的回复会继续更新。</p>
+      <label class="field-label" for="replyRecoveryText">已取回正文</label>
+      <textarea class="field-input field-textarea" id="replyRecoveryText" readonly></textarea>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost btn-sm" id="replyRecoveryClose">关闭</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="replyRecoveryCopy" disabled>复制正文</button>
+        <button type="button" class="btn btn-primary btn-sm" id="replyRecoveryDownload" disabled>下载 TXT</button>
+      </div>
+    </div>
+  </dialog>
+
   <!-- Live Status Toast Host -->
   <div class="toast-host" id="toastHost" role="status" aria-live="polite" aria-atomic="false"></div>
 
   <script src="/static/theme-fx.js?v=20261203"></script>
-  <script src="/static/app.js?v=20261203"></script>
+  <script src="/static/app.js?v=reply-recovery"></script>
 </body>
 </html>

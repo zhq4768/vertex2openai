@@ -2979,6 +2979,12 @@ dialog.native-modal[open]::backdrop {
 .modal-desc { margin: 0; font-size: 0.84rem; color: var(--text-secondary); line-height: 1.6; }
 .modal-actions { display: flex; justify-content: flex-end; gap: var(--space-2); margin-top: var(--space-5); flex-wrap: wrap; }
 
+.reply-recovery { inline-size: min(44rem, calc(100% - 2rem)); }
+.reply-recovery .modal-card { max-block-size: calc(100dvh - 2rem); overflow-y: auto; }
+.reply-recovery form, .reply-recovery .modal-desc { margin-block: var(--space-3); }
+.reply-recovery-input { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-2); }
+.reply-recovery textarea { field-sizing: fixed; block-size: clamp(8rem, 32dvh, 20rem); }
+
 /* Mobile Theme Popover */
 .mobile-popover {
   position: fixed;

@@ -35,6 +35,57 @@ def request(headers=(), query=b""):
 
 
 class BufferTests(unittest.IsolatedAsyncioTestCase):
+    async def test_console_recovers_one_stream_without_acknowledging_or_switching_replies(self):
+        import httpx
+        from fastapi import FastAPI
+        from resumable import ResumableStore
+        from routes import admin_api as admin
+
+        app = FastAPI()
+        app.include_router(admin.router)
+        store = ResumableStore()
+        target = await store.create("req-target", model="gemini-test")
+        target.live_request_id = "first"
+        await store.create("req-other", model="gemini-test")
+        await store.create("req-json", kind="json")
+        await target.append(event({"content": "already sent"}))
+        await target.append(event({"reasoning_content": "private thinking"}))
+        token = admin._issue_session()
+        transport = httpx.ASGITransport(app=app)
+        last_access = target.last_access
+        try:
+            with patch.object(admin, "resumable_store", store), patch.object(
+                admin.live_tracker, "snapshot", return_value=[{"req_id": "first"}, {"req_id": "second"}]
+            ):
+                async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                    self.assertEqual((await client.get("/api/reply-buffers/req-target")).status_code, 401)
+                    client.cookies.set(admin.AUTH_COOKIE, token)
+                    listing = (await client.get("/api/reply-buffers")).json()["buffers"]
+                    self.assertEqual({buf["id"] for buf in listing}, {"req-target", "req-other"})
+                    live = (await client.get("/api/live")).json()["active"]
+                    self.assertEqual(live[0]["reply_buffer"]["id"], "req-target")
+                    self.assertNotIn("reply_buffer", live[1])
+
+                    url = "/api/reply-buffers/req-target"
+                    first = (await client.get(url)).json()
+                    self.assertEqual((first["text"], first["next"], first["done"]), ("already sent", 2, False))
+                    pending = asyncio.create_task(client.get(url, params={"start": 2, "wait": 1}))
+                    await asyncio.sleep(0)
+                    await target.append(event({"content": " plus new text"}))
+                    await target.finish()
+                    last = (await pending).json()
+                    self.assertEqual((last["text"], last["done"]), (" plus new text", True))
+                    self.assertFalse(target.fully_delivered)
+                    self.assertEqual(target.last_access, last_access)
+
+                    await store.create("req-target")
+                    stale = await client.get(url, params={"created_at": first["created_at"], "start": 3})
+                    self.assertEqual(stale.status_code, 409)
+                    await store.drop("req-target")
+                    self.assertEqual((await client.get(url)).status_code, 404)
+        finally:
+            admin._revoke_session(token)
+
     async def test_sweep_honors_independent_active_delivered_and_error_retention(self):
         import time
         from resumable import ResumableStore

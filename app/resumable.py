@@ -180,6 +180,28 @@ class ResumableBuffer:
         start = max(0, start)
         return self.events[start:start + max(1, limit)]
 
+    def visible_reply_page(self, start: int, limit: int) -> dict:
+        frames = self.snapshot(start, limit)
+        text = []
+        for frame in frames:
+            payload = _sse_payload(_sse_data(frame))
+            if _stream_error(payload):
+                continue
+            for choice in payload.get("choices") or []:
+                if choice.get("index", 0) != 0:
+                    continue
+                content = (choice.get("delta") or {}).get("content")
+                if isinstance(content, str):
+                    text.append(content)
+        end = start + len(frames)
+        return {
+            "text": "".join(text),
+            "next": end,
+            "done": self.done and end >= self.next_seq,
+            "status": self.status,
+            "created_at": self.created_at,
+        }
+
     async def wait_for(self, seq: int, timeout: float) -> None:
         if timeout <= 0:
             return
@@ -237,6 +259,7 @@ class ResumableBuffer:
     def meta(self) -> dict:
         return {
             "id": self.id,
+            "live_request_id": self.live_request_id,
             "model": self.model,
             "kind": self.kind,
             "status": self.status,
@@ -266,10 +289,10 @@ class ResumableStore:
         self._lock = asyncio.Lock()
         self._pumps: Dict[str, asyncio.Task] = {}
 
-    async def get(self, stream_id: str) -> Optional[ResumableBuffer]:
+    async def get(self, stream_id: str, *, touch: bool = True) -> Optional[ResumableBuffer]:
         async with self._lock:
             buf = self._buffers.get(stream_id)
-            if buf:
+            if buf and touch:
                 buf.last_access = time.time()
             return buf
 
