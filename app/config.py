@@ -105,6 +105,7 @@ DEFAULT_SETTINGS = {
     "safety_score": SAFETY_SCORE,
     "debug_outbound": False,
     "express_location": "global",
+    "express_priority_paygo": False,
     "resumable_enabled": True,
     "resumable_ttl_seconds": 1800,
     "resumable_active_timeout_minutes": 0,

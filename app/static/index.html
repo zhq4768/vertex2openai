@@ -1053,6 +1053,13 @@
                       </optgroup>
                     </select>
                   </div>
+                  <div class="setting-row">
+                    <div class="setting-info">
+                      <label class="setting-title-label" for="express_priority_paygo">请求 Priority PayGo</label>
+                      <div class="setting-desc">仅用于 Express 已绑定项目的 global 请求。Google 按实际服务档位计费，优先档费率较高。</div>
+                    </div>
+                    <span class="switch"><input type="checkbox" id="express_priority_paygo" onchange="onParamChange()" /><span class="switch-track" aria-hidden="true"></span></span>
+                  </div>
                   <div id="h_loc" class="help-drawer">
                     决定 Express 标准模式请求钉定到哪个区域，优先使用当前选中 Key 自有的 Project ID 拼装完整资源路径；若钉定路径失败会自动回退裸模型名重试一次。
                     <div><span class="help-code" translate="no">express_location</span></div>
@@ -1447,6 +1454,6 @@
   <div class="toast-host" id="toastHost" role="status" aria-live="polite" aria-atomic="false"></div>
 
   <script src="/static/theme-fx.js?v=20261203"></script>
-  <script src="/static/app.js?v=keep-running"></script>
+  <script src="/static/app.js?v=1.0.0"></script>
 </body>
 </html>

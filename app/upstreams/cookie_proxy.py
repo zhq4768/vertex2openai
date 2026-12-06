@@ -26,6 +26,7 @@ from runtime_state import app_state
 import config as app_config
 import model_capabilities as mc
 from message_processing import (
+    LEGACY_THOUGHT_SEP,
     DEFAULT_IMAGE_PREFILL_NUDGE,
     _create_safety_ratings_html,
     apply_console_injection,
@@ -653,12 +654,10 @@ def _openai_tool_call(response_id: str, call_index: int, call: dict) -> dict:
     name, args = call["name"], call.get("args") or {}
     call_id = call.get("id") or _stable_cookie_tool_call_id(response_id, call_index, name, args)
     signature = _signature_bytes_from_wire(call.get("thought_signature"))
-    if signature:
-        signature_store.put_record(call_id, SignatureRecord(SignatureState.SIGNED, signature))
-    elif call_index > 0:
-        signature_store.put_unsigned_follower(call_id)
-    else:
-        signature_store.put_no_thought(call_id)
+    state = SignatureState.UNSIGNED_FOLLOWER if call_index else SignatureState.NO_THOUGHT
+    signature_store.put_record(call_id, SignatureRecord(
+        SignatureState.SIGNED if signature else state, signature, upstream_id=bool(call.get("id")),
+    ))
     payload = {
         "id": call_id,
         "type": "function",
@@ -779,9 +778,11 @@ def _convert_messages_to_contents(
         if role == "tool":
             name = getattr(msg, "name", None) or call_names.get(getattr(msg, "tool_call_id", "") or "")
             if native_tools and name:
-                contents.append({"role": "user", "parts": [{
-                    "functionResponse": {"name": name, "response": _coerce_tool_response(content)}
-                }]})
+                result = {"name": name, "response": _coerce_tool_response(content)}
+                call_id = (msg.tool_call_id or "").partition(LEGACY_THOUGHT_SEP)[0]
+                if signature_store.should_echo_id(call_id):
+                    result["id"] = call_id
+                contents.append({"role": "user", "parts": [{"functionResponse": result}]})
             else:
                 body = _plain_text_of(content)
                 contents.append({"role": "user",
@@ -805,7 +806,7 @@ def _convert_messages_to_contents(
             for tool_index, tc in enumerate(tool_calls):
                 fn = (tc or {}).get("function") or {}
                 explicit_sig, _ = signature_from_extra(tc)
-                _, signature = resolve_tool_call_signature(
+                call_id, signature = resolve_tool_call_signature(
                     str((tc or {}).get("id") or ""),
                     require_signature=(require_sig and tool_index == 0),
                     explicit_signature=explicit_sig,
@@ -816,6 +817,8 @@ def _convert_messages_to_contents(
                     "name": str(fn.get("name") or "unknown"),
                     "args": _parse_function_args(fn.get("arguments", {})),
                 }}
+                if signature_store.should_echo_id(call_id):
+                    part["functionCall"]["id"] = call_id
                 encoded = _encode_wire_signature(signature)
                 if encoded:
                     part["thoughtSignature"] = encoded
@@ -2340,9 +2343,7 @@ class CookieProxyUpstream(BaseUpstream):
                                     if first_stream_tool_id:
                                         rec_chk = signature_store.get_record(first_stream_tool_id)
                                         if rec_chk is None or rec_chk.state is not SignatureState.SIGNED:
-                                            signature_store.put_record(
-                                                first_stream_tool_id, SignatureRecord(SignatureState.SIGNED, signature)
-                                            )
+                                            signature_store.add_late_signature(first_stream_tool_id, signature)
                                 if signature and pending_stream_imgs:
                                     for ib in pending_stream_imgs:
                                         if not image_signature_store.get(ib):
@@ -2791,9 +2792,7 @@ class CookieProxyUpstream(BaseUpstream):
                                 if f_id:
                                     rec_chk = signature_store.get_record(f_id)
                                     if rec_chk is None or rec_chk.state is not SignatureState.SIGNED:
-                                        signature_store.put_record(
-                                            f_id, SignatureRecord(SignatureState.SIGNED, sig)
-                                        )
+                                        signature_store.add_late_signature(f_id, sig)
                         if sig and pending_nonstream_imgs:
                             for ib in pending_nonstream_imgs:
                                 if not image_signature_store.get(ib):

@@ -1,3 +1,11 @@
+## v1.0.0 · 2026-12-07
+
+- 在「模型参数 → 全局基础设施设置 → 标准模式区域路由」增加 Priority PayGo 开关，默认关闭。仅在已钉定 global 的 Express 请求上生效。优先档由 Google 按实际服务档位计费。
+- 数据概览增加「首字前重发」。结束尚在等待的上游尝试，沿用原酒馆连接与缓冲 ID，重新选取可用凭证。已交付正文或工具后禁止重发。显式退避提示继续生效于常规凭证轮换。
+- 工具调用和工具结果回传 Google 原始 ID，代理补出的 ID 留在兼容接口侧。修正并行工具间误借后一个工具签名的问题。
+- 长文续写优先读取上游输出 token 总数及分项。数字缺失时显示本段实际字符数和正文 token 估算；回传用量、SQLite 计量与估算分开。
+- 数据概览按交付给客户端的正文字符更新，调用记录附带缓冲 ID，方便核对等待和完成状态。
+
 ## 2026-11-19 新增 `gemini-4-neon`、模型分类配置驱动与双通道 Function Calling / 思考签名深度修复
 
 ### 1. 新增 `gemini-4-neon` & `vertexModels.json` 分类能力驱动（`vertexModels.json`、`app/model_loader.py`、`app/model_capabilities.py`、`app/main.py`、`README.md`）

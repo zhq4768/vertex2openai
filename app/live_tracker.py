@@ -16,6 +16,10 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
+class ManualResend(Exception):
+    """A dashboard action interrupted an upstream wait before delivery."""
+
+
 class _LiveRequest:
     __slots__ = (
         "req_id",
@@ -38,6 +42,8 @@ class _LiveRequest:
         "note",
         "aborted",
         "cancel_callbacks",
+        "retry_task",
+        "retry_generation",
     )
 
     def __init__(
@@ -68,6 +74,8 @@ class _LiveRequest:
         self.retries = 0
         self.note = ""
         self.aborted = threading.Event()
+        self.retry_task = None
+        self.retry_generation = 0
         self.cancel_callbacks: List[Tuple[Optional[asyncio.AbstractEventLoop], Callable[[], Any]]] = []
 
     def to_public_dict(self) -> Dict[str, Any]:
@@ -108,6 +116,8 @@ class _LiveRequest:
             "retries": self.retries,
             "note": self.note,
             "aborted": self.aborted.is_set(),
+            "can_retry": bool(self.retry_task and not self.retry_task.done() and not self.aborted.is_set()),
+            "retry_generation": self.retry_generation,
             "started_at": self.started_wall,
             "finished": False,
             "status": "running",
@@ -215,6 +225,47 @@ class LiveRequestTracker:
                         item.connect_done_mono = now_m
                     if item.body_start_mono is None:
                         item.body_start_mono = now_m
+
+    async def wait_before_output(self, req_id, awaitable):
+        # The HTTP action and this wait run on the gateway event loop. Only cancel
+        # the current upstream read, never the response pump or its buffer.
+        with self._lock:
+            item = self._active.get(req_id)
+            if item and not item.aborted.is_set() and not item.chars:
+                task = asyncio.ensure_future(awaitable)
+                generation = item.retry_generation
+                item.retry_task = task
+            else:
+                task = None
+        if task is None:
+            return await awaitable
+        try:
+            try:
+                result = await task
+            except asyncio.CancelledError:
+                if (generation == item.retry_generation or item.aborted.is_set()
+                        or asyncio.current_task().cancelling()):
+                    raise
+                raise ManualResend() from None
+            if generation != item.retry_generation and not item.aborted.is_set():
+                raise ManualResend()
+            return result
+        finally:
+            with self._lock:
+                if item.retry_task is task:
+                    item.retry_task = None
+
+    def request_resend(self, req_id: str, generation: int) -> bool:
+        with self._lock:
+            item = self._active.get(req_id)
+            if not item or item.chars or item.aborted.is_set() or generation != item.retry_generation:
+                return False
+            task = item.retry_task
+            if not task or task.done() or not task.cancel():
+                return False
+            item.retry_generation += 1
+            item.retry_task = None
+            return True
 
     def register_cancel_callback(
         self,

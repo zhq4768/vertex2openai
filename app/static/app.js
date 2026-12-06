@@ -36,7 +36,7 @@
 
   const GENERATION_TIMING_KEYS = Array.from(document.querySelectorAll("[data-generation-timing]"), el => el.id);
   const GLOBAL_KEYS = [
-    "express_location", "retry_max", "retry_backoff_seconds", "cross_channel_fallback",
+    "express_location", "express_priority_paygo", "retry_max", "retry_backoff_seconds", "cross_channel_fallback",
     "img_compress_enabled", "img_compress_max_dim", "img_compress_max_mb", "img_compress_quality",
     "fake_streaming", "fake_streaming_interval",
     "resumable_enabled", "resumable_ttl_seconds", "resumable_max_streams",
@@ -1130,7 +1130,7 @@
         ? ` · 距上次出字 ${Math.floor(bodyIdle)} 秒`
         : (it.tps_est ? ` · ≈${it.tps_est} tok/s` : "");
       const s2Txt = it.chars > 0
-        ? `${fmtNum(it.chars)} 字${bodyStatus}`
+        ? `${fmtNum(it.chars)} 字符${bodyStatus}`
         : (isFin ? (st === "error" ? "未产出正文" : "已结束") : (it.is_stream ? "等待正文首字" : "整包生成中"));
 
       let s3Title = "4. 通道守护";
@@ -1164,6 +1164,7 @@
         ? `<span class="num secondary-note">总耗时 ${Number(it.elapsed_sec || 0).toFixed(1)}s</span>
            <span class="pill num" title="30 秒内若有新请求会立即切换，无新请求将自动收起">${Number(it.linger_remain || 30)}s 后收起</span>`
         : `<span class="num secondary-note">已耗时 ${Number(it.elapsed_sec || 0).toFixed(1)}s</span>
+           <button type="button" class="btn btn-ghost btn-sm" ${it.can_retry ? "" : "disabled"} title="结束当前尝试，在同一缓冲中重新请求" onclick="retryLiveReq(this, '${escHtml(it.req_id)}', ${Number(it.retry_generation) || 0})">首字前重发</button>
            <button type="button" class="btn btn-danger-soft btn-sm" ${it.aborted ? "disabled" : ""} title="停止上游生成并清除这条请求的缓冲" onclick="abortLiveReq('${escHtml(it.req_id)}')">
              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
              ${it.aborted ? "中止中…" : "中止请求"}
@@ -1215,6 +1216,18 @@
     }).join("");
     wrap.classList.add("open");
   }
+
+  window.retryLiveReq = async function (button, id, generation) {
+    button.disabled = true;
+    try {
+      const response = await apiFetch(`/api/live/${encodeURIComponent(id)}/retry?generation=${generation}`, { method: "POST" });
+      showToast(response.ok ? "已请求重发，酒馆仍跟随这条回复。" : "当前请求状态已变化，请查看最新进度。");
+    } catch {
+      showToast("重发请求未确认，请查看最新进度。", { type: "error" });
+    } finally {
+      fetchLive();
+    }
+  };
 
   window.abortLiveReq = async function (reqId) {
     try {
@@ -2099,6 +2112,7 @@
 
   function collectGlobalInfraPatch() {
     return {
+      express_priority_paygo: Boolean(getElVal("express_priority_paygo")),
       express_location: getElVal("express_location"),
       img_compress_enabled: Boolean(getElVal("img_compress_enabled")),
       img_compress_max_dim: numOr("img_compress_max_dim", 1536),
@@ -2903,18 +2917,32 @@
     if (!r.upstream_started) return "";
     const budget = n => n == null ? "由上游决定" : `${fmtNum(n)} tokens`;
     const rows = [`输出预算：请求 ${budget(r.requested_max_tokens)} · 实际请求 ${budget(r.sent_max_tokens)}`];
+    if (r.buffer_id) rows.push("缓冲 ID · " + escHtml(r.buffer_id));
     if (r.unary_long_decode) rows.push("Long Decode：SDK 自动续接一元响应");
     else if (r.saw_continuation_token) rows.push("Long Decode：收到上游检查点");
     if (r.tag_stop_reason) rows.push("标签截停：" + escHtml(r.tag_stop_reason));
     if (r.synthetic_halt_reason) rows.push("抗截断提前收口：" + escHtml(r.synthetic_halt_reason));
     const segments = Array.isArray(r.text_segment_usage) ? r.text_segment_usage : [];
+    // Older records retained character counts without storing an estimate.
+    const estimateOf = s => {
+      if (Number.isInteger(s.estimated_output_tokens)) return s.estimated_output_tokens;
+      if (["partial", "missing"].includes(s.usage_status) && !s.output_tokens && s.out_chars > 0)
+        return Math.max(1, Math.round(s.out_chars / 1.65));
+      return null;
+    };
     if (r.text_continuation_segments > 0 || segments.some(s => s.usage_status !== "reported")) {
       for (const s of segments) {
         const chars = Number.isInteger(s.out_chars) ? ` · 新增正文 ${fmtNum(s.out_chars)} 字符` : "";
         const usage = s.usage_status === "missing" ? "上游未回传用量" :
           `输入 ${fmtNum(s.prompt_tokens)} · 思考 ${fmtNum(s.thoughts_tokens)} · 正文 ${fmtNum(s.output_tokens)} · 总计 ${fmtNum(s.total_tokens)}${s.usage_status === "partial" ? "（部分回传）" : ""}`;
-        rows.push(`第 ${fmtNum(s.segment)} 段 · ${budget(s.max_output_tokens)} · ${escHtml(s.finish_reason || "无结束状态")}${chars} · ${usage}`);
+        const estimatedTokens = estimateOf(s);
+        const estimate = estimatedTokens == null ? "" : ` · 正文估算 ≈${fmtNum(estimatedTokens)} tokens`;
+        rows.push(`第 ${fmtNum(s.segment)} 段 · ${budget(s.max_output_tokens)} · ${escHtml(s.finish_reason || "无结束状态")}${chars} · ${usage}${estimate}`);
       }
+    }
+    if (segments.some(s => estimateOf(s) != null) && segments.every(s => s.usage_status === "reported" || s.output_tokens > 0 || estimateOf(s) != null)) {
+      const approx = segments.reduce((sum, s) => sum + (estimateOf(s) ?? s.output_tokens ?? 0), 0);
+      rows.push(`各段正文合计约 ${fmtNum(approx)} tokens（含估算，未计入用量统计）`);
     }
     return `<div class="record-detail-text">${rows.map(row => `<div>${row}</div>`).join("")}</div>`;
   }

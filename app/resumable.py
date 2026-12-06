@@ -465,9 +465,11 @@ class DetachedRequest:
         self._request = request
         self._buf = buf
 
-    def bind_live_request(self, req_id: str) -> None:
+    def bind_live_request(self, req_id: str) -> Optional[str]:
         if self._buf is not None:
             self._buf.live_request_id = req_id
+            return self._buf.id
+        return None
 
     async def is_disconnected(self) -> bool:
         if self._buf is not None:

@@ -113,6 +113,7 @@ def _client_cache_key(api_key: str, http_options: Any = None) -> tuple:
     return (
         api_key,
         str(base_url),
+        tuple(sorted((getattr(http_options, "headers", None) or {}).items())),
         int(timeout) if isinstance(timeout, (int, float)) else 0,
         str(app_config.PROXY_URL or ""),
         str(app_config.SSL_CERT_FILE or ""),
@@ -374,11 +375,13 @@ class ExpressSDKUpstream(BaseUpstream):
         model_to_call = resolve_express_model_path(
             base_model_name, ctx["inj_settings"], key_project_id=key_record.get("project_id", "")
         )
-        def make_client() -> Any:
-            http_options = get_http_options(timeout_ms=timeout_minutes * 60_000)
+        def make_client(priority: bool = False) -> Any:
+            http_options = get_http_options(timeout_ms=timeout_minutes * 60_000, priority_paygo=priority)
             return create_express_genai_client(api_key=express_api_key, http_options=http_options)
 
-        client_to_use = make_client()
+        priority = (app_state.get_setting("express_priority_paygo", False) is True
+                    and "/locations/global/" in model_to_call)
+        client_to_use = make_client(priority)
         _log_resolved_endpoint(client_to_use)
         if model_to_call != base_model_name:
             print(f"🌐 [上游端点] Key #{key_record.get('index', 0) + 1} 已钉定 location：{model_to_call}")

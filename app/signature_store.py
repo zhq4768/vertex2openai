@@ -37,6 +37,7 @@ class SignatureState(str, Enum):
 class SignatureRecord:
     state: SignatureState
     signature: Optional[bytes] = None
+    upstream_id: bool = False
 
     def __post_init__(self) -> None:
         if self.state is SignatureState.SIGNED and not self.signature:
@@ -52,7 +53,7 @@ class SignatureStore:
                  max_entries: int = DEFAULT_MAX_ENTRIES):
         self._ttl = ttl_seconds
         self._max = max_entries
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._data: "OrderedDict[str, tuple[float, SignatureRecord]]" = OrderedDict()
 
     def put_record(self, call_id: str, record: SignatureRecord) -> None:
@@ -77,6 +78,18 @@ class SignatureStore:
 
     def put_unknown(self, call_id: str) -> None:
         self.put_record(call_id, SignatureRecord(SignatureState.UNKNOWN))
+
+    def should_echo_id(self, call_id: str) -> bool:
+        if not call_id:
+            return False
+        record = self.get_record(call_id)
+        return record.upstream_id if record else call_id.startswith("function-call-")
+
+    def add_late_signature(self, call_id: str, signature: bytes) -> None:
+        with self._lock:
+            record = self.get_record(call_id)
+            self.put_record(call_id, SignatureRecord(SignatureState.SIGNED, signature,
+                                                     upstream_id=bool(record and record.upstream_id)))
 
     def get_record(self, call_id: str) -> Optional[SignatureRecord]:
         if not call_id:

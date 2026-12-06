@@ -13,6 +13,7 @@ from uuid import uuid4
 import httpx
 from google.genai import types
 from google.genai.errors import APIError
+from call_tracker import candidate_token_count
 from error_utils import MAX_AUTOMATIC_RETRY_WAIT, exponential_retry_delay
 
 try:
@@ -321,6 +322,10 @@ def _combine_usage(previous, current):
 
 
 def _merge_usage_snapshot(previous, current):
+    if getattr(current, "candidates_token_count", None) is None:
+        output_count = candidate_token_count(current)
+        if output_count is not None:
+            current = current.model_copy(update={"candidates_token_count": output_count})
     if previous is None:
         return current
     merged = {}

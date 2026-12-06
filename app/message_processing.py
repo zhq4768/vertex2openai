@@ -219,18 +219,12 @@ def build_tool_call_id(fc: Any, part: Any,
     real_id = getattr(fc, "id", None) or ""
     if not isinstance(real_id, str):
         real_id = str(real_id)
-    if not real_id:
+    upstream_id = bool(real_id)
+    if not upstream_id:
         real_id = "call_" + uuid.uuid4().hex[:16]
-
     sig = _signature_bytes(part, fc)
-    if sig:
-        signature_store.put_record(real_id, SignatureRecord(SignatureState.SIGNED, sig))
-    elif missing_state is SignatureState.UNSIGNED_FOLLOWER:
-        signature_store.put_unsigned_follower(real_id)
-    elif missing_state is SignatureState.NO_THOUGHT:
-        signature_store.put_no_thought(real_id)
-    else:
-        signature_store.put_unknown(real_id)
+    state = SignatureState.SIGNED if sig else missing_state
+    signature_store.put_record(real_id, SignatureRecord(state, sig, upstream_id=upstream_id))
     return real_id
 
 
@@ -1424,9 +1418,6 @@ class FunctionCallStreamAssembler:
             fc_partial = getattr(fc, "partial_args", None)
             fc_will_continue = bool(getattr(fc, "will_continue", False))
 
-        if thought_signature:
-            self._turn_signature = thought_signature
-
         has_args = isinstance(fc_args, dict) and len(fc_args) > 0
         has_partial = isinstance(fc_partial, list) and len(fc_partial) > 0
 
@@ -1722,7 +1713,7 @@ def create_gemini_prompt(
                 )
 
                 func_resp_kwargs = {"name": function_name, "response": tool_output_data}
-                if real_tool_id and real_tool_id.startswith("function-call-"):
+                if signature_store.should_echo_id(real_tool_id):
                     func_resp_kwargs["id"] = real_tool_id
 
                 fr_parts = []
@@ -1782,7 +1773,7 @@ def create_gemini_prompt(
                 )
 
                 fc_kwargs = {"name": function_name, "args": parsed_arguments}
-                if real_tool_id and real_tool_id.startswith("function-call-"):
+                if signature_store.should_echo_id(real_tool_id):
                     fc_kwargs["id"] = real_tool_id
 
                 try:
@@ -2444,13 +2435,12 @@ def process_gemini_response_to_openai_dict(
             order_descriptors = []
             message_signature = None
             message_signature_kind = None
-            turn_any_sig: Optional[bytes] = next(
-                (_signature_bytes(p_s, getattr(p_s, "function_call", None)) for p_s in parts_in_order if _signature_bytes(p_s, getattr(p_s, "function_call", None))),
-                None,
-            )
+            preceding_signature = None
             for part in parts_in_order:
                 fc = getattr(part, "function_call", None)
                 sig = _signature_bytes(part, fc)
+                if sig and (fc is None or (synthetic_tool_name and fc.name == synthetic_tool_name)):
+                    preceding_signature = sig
                 if fc is not None:
                     if synthetic_tool_name and getattr(fc, "name", "") == synthetic_tool_name:
                         synth_piece = extract_synthetic_content(
@@ -2466,8 +2456,8 @@ def process_gemini_response_to_openai_dict(
                             message_signature_kind = "text"
                         continue
                     # 若本轮前面的思考/文本/合成工具携带了真实签名，而首个真实工具无签名，直接继承真实签名
-                    if sig is None and tool_index == 0 and turn_any_sig is not None:
-                        sig = turn_any_sig
+                    if sig is None and tool_index == 0 and preceding_signature is not None:
+                        sig = preceding_signature
                         part = part.model_copy(update={"thought_signature": sig})
                     missing_state = (
                         SignatureState.UNSIGNED_FOLLOWER

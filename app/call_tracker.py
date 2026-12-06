@@ -50,16 +50,30 @@ def _um_get_int(um: Any, *keys: str) -> Optional[int]:
     return None
 
 
+def candidate_token_count(usage: Any) -> Optional[int]:
+    count = _um_get_int(usage, "candidates_token_count", "candidatesTokenCount")
+    if count is not None:
+        return count
+    if isinstance(usage, dict):
+        details = usage.get("candidatesTokensDetails") or usage.get("candidates_tokens_details")
+    else:
+        details = getattr(usage, "candidates_tokens_details", None)
+    counts = [_um_get_int(item, "token_count", "tokenCount") for item in details or []]
+    if counts and all(n is not None and n >= 0 for n in counts):
+        return sum(counts)
+    return None
+
+
 def _extract_raw_usage_fields(resp: Any) -> tuple[int, int, int, int, int]:
     """提取未经守恒折算的原始 (prompt_tk, explicit_th_tk, explicit_out_tk, tool_prompt_tk, total_tk)。"""
-    um = resp.get("usageMetadata") if isinstance(resp, dict) else getattr(resp, "usage_metadata", None)
+    um = (resp.get("usageMetadata") or resp.get("usage_metadata")) if isinstance(resp, dict) else getattr(resp, "usage_metadata", None)
     if not um:
         return 0, 0, 0, 0, 0
     p_tk = _um_get_int(um, "prompt_token_count", "promptTokenCount") or 0
     th_tk = _um_get_int(
         um, "thoughts_token_count", "thoughtsTokenCount", "thought_token_count", "thoughtTokenCount"
     ) or 0
-    out_tk = _um_get_int(um, "candidates_token_count", "candidatesTokenCount") or 0
+    out_tk = candidate_token_count(um) or 0
     tool_p_tk = _um_get_int(um, "tool_use_prompt_token_count", "toolUsePromptTokenCount") or 0
     tot_tk = _um_get_int(um, "total_token_count", "totalTokenCount") or 0
     return p_tk, th_tk, out_tk, tool_p_tk, tot_tk
@@ -67,7 +81,7 @@ def _extract_raw_usage_fields(resp: Any) -> tuple[int, int, int, int, int]:
 
 def _extract_cached_tokens(resp: Any) -> int:
     """提取 Vertex AI 隐式前缀缓存命中 Token 数（cached_content_token_count / cachedContentTokenCount）。"""
-    um = resp.get("usageMetadata") if isinstance(resp, dict) else getattr(resp, "usage_metadata", None)
+    um = (resp.get("usageMetadata") or resp.get("usage_metadata")) if isinstance(resp, dict) else getattr(resp, "usage_metadata", None)
     if not um:
         return 0
     cached = _um_get_int(um, "cached_content_token_count", "cachedContentTokenCount") or 0
@@ -272,6 +286,7 @@ class CallTraceTracker:
         self.last_channel: str = primary_channel
 
         # 注册至实况脉冲追踪器
+        self.buffer_id = None
         self.req_id: str = live_tracker.start(
             model=self.model_display,
             channel=primary_channel,
@@ -386,6 +401,7 @@ class CallTraceTracker:
 
     def output_diagnostics(self) -> dict:
         return {
+            "buffer_id": self.buffer_id,
             "requested_max_tokens": self.requested_max_tokens,
             "max_tokens_source": self.max_tokens_source if self.requested_max_tokens is not None else "",
             "sent_max_tokens": self.sent_max_tokens,

@@ -19,6 +19,7 @@ DEFAULT_TIMEOUT_MS = 1_800_000
 def get_http_options(
     base_url: Optional[str] = None,
     timeout_ms: int = DEFAULT_TIMEOUT_MS,
+    *, priority_paygo: bool = False,
 ) -> types.HttpOptions:
     """构造 google-genai HTTP 选项：长思考超时、代理、自定义证书、base_url。"""
     client_args = {"timeout": httpx.Timeout(connect=30.0, read=timeout_ms / 1000, write=30.0, pool=10.0)}
@@ -44,6 +45,11 @@ def get_http_options(
         "client_args": client_args,
         "async_client_args": async_client_args,
     }
+    if priority_paygo:
+        options["headers"] = {
+            "X-Vertex-AI-LLM-Request-Type": "shared",
+            "X-Vertex-AI-LLM-Shared-Request-Type": "priority",
+        }
     resolved_base_url = base_url or (app_config.VERTEX_BASE_URL or None)
     if resolved_base_url:
         options["base_url"] = resolved_base_url

@@ -741,6 +741,8 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
             async def generate_content(self, **kwargs):
                 item = sequences[self.calls][0]
                 self.calls += 1
+                if callable(item):
+                    item = await item()
                 if isinstance(item, Exception):
                     raise item
                 return item
@@ -887,6 +889,112 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
                     output_limit=500000 if long else None, expect_timeout_minutes=expected,
                 )
                 self.assertEqual(calls, 1)
+
+    async def test_manual_resend_replaces_pending_call_without_spending_auto_retries(self):
+        import httpx
+        from fastapi import FastAPI
+        from routes import admin_api
+        from live_tracker import live_tracker
+
+        app = FastAPI()
+        app.include_router(admin_api.router)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as admin:
+            admin.cookies.set(admin_api.AUTH_COOKIE, admin_api._issue_session())
+            for stream, fake in ((True, False), (True, True), (False, False)):
+                with self.subTest(stream=stream, fake=fake):
+                    started = asyncio.Event()
+                    closed = asyncio.Event()
+
+                    async def stall():
+                        started.set()
+                        try:
+                            await asyncio.Future()
+                        finally:
+                            closed.set()
+
+                    run = asyncio.create_task(self.run_stream(
+                        [[stall], [self.sdk_chunk("replacement", "STOP")]], stream=stream,
+                        fake_stream=fake, retry_settings=(0, 0), key_count=2,
+                    ))
+                    try:
+                        await asyncio.wait_for(started.wait(), 3)
+                        active, = live_tracker.snapshot()
+                        self.assertTrue(active["can_retry"])
+                        url = f"/api/live/{active['req_id']}/retry?generation=0"
+                        self.assertTrue((await admin.post(url)).is_success)
+                        self.assertEqual((await admin.post(url)).status_code, 409)
+                        calls, reply = await asyncio.wait_for(run, 5)
+                        self.assertEqual(calls, 2)
+                        self.assertIn("replacement", reply)
+                        self.assertTrue(closed.is_set())
+                    finally:
+                        if not run.done():
+                            run.cancel()
+                            await asyncio.gather(run, return_exceptions=True)
+
+    async def test_delivered_text_blocks_resend_and_counts_actual_characters(self):
+        from live_tracker import live_tracker
+
+        async def inspect():
+            active, = live_tracker.snapshot()
+            self.assertEqual(active["chars"], len("正文 abc"))
+            self.assertFalse(active["can_retry"])
+            self.assertFalse(live_tracker.request_resend(active["req_id"], active["retry_generation"]))
+            return self.sdk_chunk("!", "STOP")
+
+        calls, _ = await self.run_stream([[self.sdk_chunk("正文 abc"), inspect]])
+        self.assertEqual(calls, 1)
+
+    def test_partial_usage_details_across_checkpoints(self):
+        from google.genai import types
+        from express_resume import _merge_usage_snapshot, _combine_usage
+        from call_tracker import _extract_raw_usage_fields
+        U = types.GenerateContentResponseUsageMetadata
+        first = _merge_usage_snapshot(None, U(candidates_tokens_details=[{"modality": "TEXT", "token_count": 17}]))
+        second = _merge_usage_snapshot(None, U(candidates_token_count=9))
+        self.assertEqual(_combine_usage(first, second).candidates_token_count, 26)
+        self.assertEqual(_extract_raw_usage_fields({"usageMetadata": {"candidatesTokenCount": 5,
+            "candidatesTokensDetails": [{"tokenCount": 5}]}})[2], 5)
+
+    def test_priority_requires_opt_in_pinned_global_and_separate_client_cache(self):
+        import upstreams.express_sdk as express
+        from http_options import get_http_options
+        normal = get_http_options()
+        priority = get_http_options(priority_paygo=True)
+        self.assertNotEqual(express._client_cache_key("fixture", normal), express._client_cache_key("fixture", priority))
+        upstream = express.ExpressSDKUpstream()
+        for on, region, project, expected in ((False, "global", "proj", False), (True, "global", "proj", True),
+                                               (True, "us", "proj", False), (True, "global", "", False)):
+            with self.subTest(on=on, region=region, project=project), patch.object(
+                express.app_state, "get_setting", return_value=on
+            ), patch.object(express, "create_express_genai_client", side_effect=lambda api_key, http_options: http_options):
+                spec = upstream.build_key_call_spec(
+                    {"base_model_name": "gemini-4-carbon", "inj_settings": {"express_location": region}},
+                    {"key": "fixture", "project_id": project}, timeout_minutes=60,
+                )
+                self.assertEqual((spec["client"].headers or {}).get("X-Vertex-AI-LLM-Shared-Request-Type"),
+                                 "priority" if expected else None)
+                self.assertFalse(spec["fallback_client_factory"]().headers)
+
+    def test_parallel_upstream_ids_round_trip_without_copying_a_later_signature(self):
+        from google.genai import types
+        from message_processing import process_gemini_response_to_openai_dict, create_gemini_prompt
+        from models import OpenAIMessage
+        from signature_store import signature_store
+        parts = [types.Part(function_call=types.FunctionCall(name="lookup", id=cid, args={"q":i}), thought_signature=sig)
+                 for i, (cid, sig) in enumerate((("opaque-1", None), ("opaque-2", b"second"), (None, None)))]
+        response = types.GenerateContentResponse(candidates=[types.Candidate(
+            content=types.Content(role="model", parts=parts), finish_reason="STOP")])
+        msg = process_gemini_response_to_openai_dict(response, "gemini-4-carbon")["choices"][0]["message"]
+        calls = msg["tool_calls"]
+        self.assertNotIn("extra_content", calls[0])
+        signature_store.add_late_signature("opaque-1", b"late")
+        history = [OpenAIMessage(role="user", content="go"), OpenAIMessage(**msg)]
+        history.extend(OpenAIMessage(role="tool", content="ok", tool_call_id=c["id"]) for c in calls)
+        decoded = [p for c in create_gemini_prompt(history, "gemini-4-carbon") for p in c.parts]
+        self.assertEqual([p.function_call.id for p in decoded if p.function_call], ["opaque-1", "opaque-2", None])
+        self.assertEqual([p.function_response.id for p in decoded if p.function_response], ["opaque-1", "opaque-2", None])
+        self.assertEqual([p.thought_signature for p in decoded if p.function_call][:2], [b"late", b"second"])
 
     async def test_metadata_only_does_not_disable_retry(self):
         import httpx
@@ -1121,6 +1229,9 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
         record = recorder.get_payload()["records"][0]
         self.assertEqual([(s["max_output_tokens"], s["finish_reason"], s["usage_status"]) for s in record["text_segment_usage"]],
                          [(500000, "MALFORMED_FUNCTION_CALL", "missing"), (49152, "STOP", "reported")])
+        self.assertEqual(record["text_segment_usage"][0]["estimated_output_tokens"], round(len(first_body) / 1.65))
+        self.assertIsNone(record["text_segment_usage"][1]["estimated_output_tokens"])
+        self.assertTrue(record["buffer_id"].startswith("req-"))
         self.assertEqual(record["out_tk"], 16802)
         self.assertEqual([stage["out_chars"] for stage in record["text_segment_usage"]],
                          [len(first_body), len(second_body)])

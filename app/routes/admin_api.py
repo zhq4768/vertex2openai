@@ -290,6 +290,13 @@ async def keep_live_request_api(req_id: str, _auth: bool = Depends(require_auth)
     return {"id": stream_id}
 
 
+@router.post("/api/live/{req_id}/retry")
+async def retry_live_request_api(req_id: str, generation: int, _auth: bool = Depends(require_auth)):
+    if not live_tracker.request_resend(req_id, generation):
+        raise HTTPException(409, "请求已开始交付、已重发或已结束。")
+    return {"ok": True}
+
+
 @router.post("/api/live/{req_id}/abort")
 async def abort_live_request_api(req_id: str, _auth: bool = Depends(require_auth)):
     ok = live_tracker.abort(req_id)
@@ -340,6 +347,8 @@ async def update_settings_api(request: Request, _auth: bool = Depends(require_au
         patch = {}
     if not isinstance(patch, dict):
         return JSONResponse(status_code=400, content={"error": "请求体必须是 JSON 对象。"})
+    if "express_priority_paygo" in patch and not isinstance(patch["express_priority_paygo"], bool):
+        raise HTTPException(400, "Priority 开关需要布尔值。")
     for key in config.GENERATION_TIMING_RANGES.keys() & patch.keys():
         if not config.valid_generation_timing(key, patch[key]):
             lower, upper, fractional = config.GENERATION_TIMING_RANGES[key]
