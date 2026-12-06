@@ -86,6 +86,50 @@ class BufferTests(unittest.IsolatedAsyncioTestCase):
         finally:
             admin._revoke_session(token)
 
+    async def test_archive_after_restart_preserves_rolls_offsets_and_only_visible_text(self):
+        import tempfile
+        import time
+        import reply_archive
+        from fastapi import HTTPException
+        from resumable import ResumableStore
+        from routes import admin_api as admin
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            reply_archive, "ARCHIVE_PATH", Path(tmp) / "replies.db"
+        ), patch("resumable._setting", return_value=7):
+            first = ResumableBuffer("same", "test-model")
+            await pump_stream(first, frames(event({"content": "甲"}), event({"reasoning_content": "私密"}),
+                                            event({"content": "乙"}), DONE_FRAME))
+            second = ResumableBuffer("same", "test-model", kind="json")
+            await second.finish(payload={"choices": [{"message": {"content": "新回复"}}]})
+            partial = ResumableBuffer("partial", "test-model")
+            await pump_stream(partial, frames(event({"content": "保留这段"})))
+            aborted = ResumableBuffer("aborted")
+            await aborted.append(event({"content": "丢弃"}), {"choices": [{"delta": {"content": "丢弃"}}]})
+            await aborted.finish("cancelled")
+            with patch("resumable._setting", return_value=0):
+                off = ResumableBuffer("off", kind="json")
+                await off.finish(payload={"choices": [{"message": {"content": "关闭存档"}}]})
+            with patch.object(admin, "resumable_store", ResumableStore()):
+                listing = json.loads((await admin.get_reply_buffers_api(True)).body)["buffers"]
+                self.assertEqual(len(listing), 3)
+                self.assertTrue(all(item["archived"] for item in listing))
+                for sid, stamp, start, expected in (
+                    ("same", None, 0, "新回复"), ("same", first.created_at, 0, "甲乙"),
+                    ("same", first.created_at, 1, "乙"), ("partial", None, 0, "保留这段"),
+                ):
+                    page = json.loads((await admin.get_reply_buffer_api(sid, start, 0, stamp, True)).body)
+                    self.assertEqual(page["text"], expected)
+                    self.assertTrue(page["done"])
+                    self.assertEqual(page["status"], "error" if sid == "partial" else "done")
+                self.assertIsNone(await admin.resumable_store.get("same"))
+                with patch.object(reply_archive.time, "time", return_value=time.time() + 8 * 86400):
+                    reply_archive.prune()
+                    self.assertEqual(reply_archive.list_replies(), [])
+                    with self.assertRaises(HTTPException) as gone:
+                        await admin.get_reply_buffer_api("same", 0, 0, None, True)
+                    self.assertEqual(gone.exception.status_code, 404)
+
     async def test_sweep_honors_independent_active_delivered_and_error_retention(self):
         import time
         from resumable import ResumableStore

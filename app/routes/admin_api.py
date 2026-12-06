@@ -18,6 +18,8 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from pydantic import BaseModel
 
 import config
+import reply_archive
+import sqlite3
 import express_key_probe
 import model_capabilities as mc
 from api_helpers import create_openai_error_response, execute_unified_completion, extract_upstream_error
@@ -259,6 +261,14 @@ async def get_reply_buffers_api(_auth: bool = Depends(require_auth)):
     items = [{field: buf[field] for field in fields}
              for buf in await resumable_store.list_meta()
              if buf["status"] != "cancelled"]
+    live = {(item["id"], item["created_at"]) for item in items}
+    try:
+        archived = await asyncio.to_thread(reply_archive.list_replies)
+    except (OSError, sqlite3.Error):
+        archived = []
+        print("⚠️ [回复存档] 无法读取本地存档列表。")
+    items.extend(item for item in archived if (item["id"], item["created_at"]) not in live)
+    items.sort(key=lambda item: item["created_at"], reverse=True)
     return JSONResponse({"buffers": items}, headers={"Cache-Control": "no-store"})
 
 
@@ -272,14 +282,21 @@ async def get_reply_buffer_api(
 ):
     headers = {"Cache-Control": "no-store"}
     buf = await resumable_store.get(stream_id, touch=False)
-    if buf is None or buf.status == "cancelled":
-        raise HTTPException(404, "此缓冲已清理或不存在。", headers=headers)
-    if created_at is not None and created_at != buf.created_at:
-        raise HTTPException(409, "此 ID 已对应另一条回复，请重新选择缓冲。", headers=headers)
-    await buf.wait_for(start, wait)
-    if await resumable_store.get(stream_id, touch=False) is not buf or buf.status == "cancelled":
-        raise HTTPException(404, "此缓冲已离开内存。", headers=headers)
-    return JSONResponse(buf.visible_reply_page(start, 500), headers=headers)
+    matches = buf is not None and (created_at is None or buf.created_at == created_at)
+    if matches and buf.status != "cancelled":
+        created_at = buf.created_at
+        await buf.wait_for(start, wait)
+        if await resumable_store.get(stream_id, touch=False) is buf and buf.status != "cancelled":
+            return JSONResponse(buf.visible_reply_page(start, 500), headers=headers)
+    try:
+        page = await asyncio.to_thread(reply_archive.read_reply, stream_id, created_at, start)
+    except (OSError, sqlite3.Error):
+        raise HTTPException(503, "暂时无法读取本地回复存档。", headers=headers)
+    if page is not None:
+        return JSONResponse(page, headers=headers)
+    if buf is not None and created_at is not None and created_at != buf.created_at:
+        raise HTTPException(409, "此 ID 已对应另一条回复，请重新选择。", headers=headers)
+    raise HTTPException(404, "这条回复的缓冲和存档均未找到。", headers=headers)
 
 
 @router.post("/api/live/{req_id}/keep-running")

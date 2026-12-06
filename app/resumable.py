@@ -3,10 +3,12 @@
 import asyncio
 import hashlib
 import json
+import sqlite3
 import time
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 import config as app_config
+import reply_archive
 from runtime_state import app_state
 
 DONE_FRAME = "data: [DONE]\n\n"
@@ -176,6 +178,12 @@ class ResumableBuffer:
                     pass
             if status_code is not None:
                 self.status_code = status_code
+            days = _setting("reply_archive_days")
+            if status in {"done", "error"} and self.content_chars and days:
+                try:
+                    await asyncio.to_thread(self._archive_reply, status, days)
+                except (OSError, sqlite3.Error) as exc:
+                    print(f"⚠️ [回复存档] {self.id} 保存失败：{type(exc).__name__}")
             self.finished_at = time.time()
             self._cond.notify_all()
 
@@ -191,14 +199,25 @@ class ResumableBuffer:
         start = max(0, start)
         return self.events[start:start + max(1, limit)]
 
+    def _archive_reply(self, status: str, days: int) -> None:
+        if self.kind == "json":
+            chunks = [_visible_text(self.payload, "message")]
+        else:
+            chunks = [self._frame_text(frame) for frame in self.events]
+        reply_archive.save_reply(self.id, self.created_at, self.model, status, days, chunks)
+
+    @staticmethod
+    def _frame_text(frame: str) -> str:
+        payload = _sse_payload(_sse_data(frame))
+        return "" if _stream_error(payload) else _visible_text(payload, "delta")
+
     def visible_reply_page(self, start: int, limit: int) -> dict:
         if self.kind == "json":
             text = _visible_text(self.payload, "message") if start == 0 and self.content_chars else ""
             end = max(start, int(self.done))
         else:
             frames = self.snapshot(start, limit)
-            payloads = (_sse_payload(_sse_data(frame)) for frame in frames)
-            text = "".join(_visible_text(payload, "delta") for payload in payloads if not _stream_error(payload))
+            text = "".join(self._frame_text(frame) for frame in frames)
             end = start + len(frames)
         return {
             "text": text,
@@ -449,6 +468,7 @@ class ResumableStore:
             try:
                 await asyncio.sleep(interval)
                 await self.sweep()
+                await asyncio.to_thread(reply_archive.prune)
             except asyncio.CancelledError:
                 raise
             except Exception as e:

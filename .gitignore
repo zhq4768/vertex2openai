@@ -126,6 +126,7 @@ credentials/
 web_state.json
 app/web_state.json
 metrics.db*
+reply_archive.db*
 test-state/
 # If you have other JSON files you *do* want to commit, but want to ensure
 # credential JSON files specifically by name or in certain locations are ignored:

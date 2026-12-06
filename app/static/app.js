@@ -1273,12 +1273,12 @@
       const response = await apiFetch("/api/reply-buffers", { cache: "no-store" });
       if (!response.ok) return;
       const { buffers } = await response.json();
-      const placeholder = new Option(buffers.length ? "选择回复或输入缓冲 ID" : "暂无回复缓冲，可手动输入 ID", "");
+      const placeholder = new Option(buffers.length ? "选择回复或输入缓冲 ID" : "暂无缓冲或存档，可手动输入 ID", "");
       const options = buffers.map((buffer) => {
-        const time = new Date(buffer.created_at * 1000).toLocaleTimeString();
+        const time = new Date(buffer.created_at * 1000).toLocaleString();
         const state = { running: "生成中", done: "已结束", error: "生成中断" }[buffer.status] || "已结束";
         const shortId = `${buffer.id.slice(0, 10)}…${buffer.id.slice(-4)}`;
-        const option = new Option(`${time} · ${buffer.model} · ${fmtNum(buffer.content_chars)} 字 · ${state} · ${shortId}`, buffer.id);
+        const option = new Option(`${time} · ${buffer.model} · ${fmtNum(buffer.content_chars)} 字 · ${buffer.archived ? "存档 · " : ""}${state} · ${shortId}`, buffer.id);
         option.dataset.createdAt = String(buffer.created_at);
         return option;
       });

@@ -1232,6 +1232,10 @@
                       <div><span class="help-code" translate="no">resumable_enabled / resumable_ttl_seconds / resumable_max_streams</span></div>
                     </div>
                     <div class="setting-row sub-indent">
+                      <label for="reply_archive_days">正文自动存档（天，0 关闭）</label>
+                      <input id="reply_archive_days" data-generation-timing type="number" required min="0" max="30" step="1" class="field-input inp-sm num" oninput="onParamChange()" />
+                    </div>
+                    <div class="setting-row sub-indent">
                       <label for="resumable_ttl_seconds">└ 续传缓冲保留时长（秒）</label>
                       <input id="resumable_ttl_seconds" type="number" inputmode="numeric" step="60" class="field-input inp-sm num" oninput="onParamChange()" />
                     </div>
@@ -1428,7 +1432,7 @@
   <dialog class="native-modal reply-recovery" id="replyRecovery" aria-labelledby="replyRecoveryTitle">
     <div class="glass-card modal-card">
       <h2 class="modal-title" id="replyRecoveryTitle">取回正文</h2>
-      <label class="field-label" for="replyRecoveryRecent">当前缓冲</label>
+      <label class="field-label" for="replyRecoveryRecent">当前缓冲与本地存档</label>
       <select class="field-select" id="replyRecoveryRecent">
         <option value="">选择回复或输入缓冲 ID</option>
       </select>
@@ -1454,6 +1458,6 @@
   <div class="toast-host" id="toastHost" role="status" aria-live="polite" aria-atomic="false"></div>
 
   <script src="/static/theme-fx.js?v=20261203"></script>
-  <script src="/static/app.js?v=1.0.0"></script>
+  <script src="/static/app.js?v=1.1.0"></script>
 </body>
 </html>

@@ -8,6 +8,7 @@ class AppSettings(BaseSettings):
     FAKE_STREAMING: bool = False
     FAKE_STREAMING_INTERVAL: float = 1.0
     MODELS_CONFIG_URL: str = ""
+    REPLY_ARCHIVE_DAYS: int = 0
     ROUNDROBIN: bool = True
     SAFETY_SCORE: bool = False
     PROXY_URL: Optional[str] = None
@@ -107,6 +108,7 @@ DEFAULT_SETTINGS = {
     "express_location": "global",
     "express_priority_paygo": False,
     "resumable_enabled": True,
+    "reply_archive_days": min(30, max(0, _settings.REPLY_ARCHIVE_DAYS)),
     "resumable_ttl_seconds": 1800,
     "resumable_active_timeout_minutes": 0,
     "resumable_disconnect_grace_seconds": 1.5,
@@ -118,6 +120,7 @@ DEFAULT_SETTINGS = {
 }
 
 GENERATION_TIMING_RANGES = {
+    "reply_archive_days": (0, 30, False),
     "retry_backoff_multiplier": (1, 10, True),
     "retry_backoff_ceiling_seconds": (1, 300, False),
     "express_resume_retry_max": (0, 20, False),

@@ -80,7 +80,7 @@ async def lifespan(app: FastAPI):
         resumable_store.cancel_all_pumps()
 
 
-app = FastAPI(title="agentplatform2api", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="agentplatform2api", version="1.1.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
