@@ -245,11 +245,143 @@ class BufferTests(unittest.IsolatedAsyncioTestCase):
             await reader.aclose()
 
             reroll = await chat._resumable_stream(request(), completion, "offline-test")
-            self.assertEqual(reroll.headers["x-resume-id"], stream_id)
+            self.assertNotEqual(reroll.headers["x-resume-id"], stream_id)
             self.assertNotIn("x-resumable-replay", reroll.headers)
             self.assertEqual(len(request_ids), 2)
             await asyncio.wait_for(old_closed.wait(), 1)
             self.assertIn("new reply", "".join([chunk async for chunk in reroll.body_iterator]))
+
+    async def test_identical_roll_keeps_old_stream_and_follows_new_stream_by_its_own_id(self):
+        import httpx
+        from fastapi import FastAPI
+        from fastapi.responses import StreamingResponse
+        import tempfile
+        import resumable
+        import reply_archive
+        from routes import admin_api as admin, chat_api as chat
+
+        gates = [asyncio.Event(), asyncio.Event()]
+        calls = []
+        store = resumable.ResumableStore()
+        completion = OpenAIRequest(model="example", stream=True, messages=[])
+        async def upstream(_, detached):
+            number = len(calls)
+            calls.append(number)
+            detached.bind_live_request(str(number))
+            async def generate():
+                yield event({"content": str(number)})
+                await gates[number].wait()
+                yield event({"content": " finished"})
+                yield DONE_FRAME
+            return StreamingResponse(generate())
+
+        app = FastAPI()
+        app.include_router(admin.router)
+        token = admin._issue_session()
+        self.addCleanup(admin._revoke_session, token)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(reply_archive, "ARCHIVE_PATH", Path(tmp) / "replies.db"), \
+             patch.dict(resumable.app_config.DEFAULT_SETTINGS, reply_archive_days=7), \
+             patch.object(chat, "_call_upstream", side_effect=upstream), \
+             patch.object(chat, "resumable_store", store), patch.object(admin, "resumable_store", store):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                old = await chat._resumable_stream(request(), completion, "client")
+                old_id = old.headers["x-resume-id"]
+                await anext(old.body_iterator)
+                await anext(old.body_iterator)
+                url = "/api/live/0/keep-and-fork"
+                self.assertEqual((await client.post(url)).status_code, 401)
+                client.cookies.set(admin.AUTH_COOKIE, token)
+                for _ in range(2):
+                    self.assertEqual((await client.post(url)).json()["id"], old_id)
+                await old.body_iterator.aclose()
+
+                cursor = request([(b"x-resume-id", old_id.encode())], query=b"resume_from=0")
+                explicit = await chat._resumable_stream(cursor, completion, "client")
+                self.assertEqual(explicit.headers["x-resume-id"], old_id)
+                new, duplicate = await asyncio.gather(*(
+                    chat._resumable_stream(request(), completion, "client") for _ in range(2)))
+                new_id = new.headers["x-resume-id"]
+                self.assertNotEqual(new_id, old_id)
+                self.assertEqual(duplicate.headers["x-resume-id"], new_id)
+                self.assertEqual(calls, [0, 1])
+                self.assertFalse((await store.get(old_id)).done)
+                self.assertFalse((await store.get(new_id)).done)
+                # A stale double-click on the old card cannot fork the newer one.
+                self.assertTrue((await client.post(url)).is_success)
+                again = await chat._resumable_stream(request(), completion, "client")
+                self.assertEqual(again.headers["x-resume-id"], new_id)
+                for n, sid in ((1, new_id), (0, old_id)):
+                    buf = await store.get(sid)
+                    gates[n].set()
+                    await buf.wait_for(100, 2)
+                    self.assertTrue(buf.done)
+                    if n == 1:
+                        self.assertFalse((await store.get(old_id)).done)
+                    endpoint = "/api/reply-buffers/" + sid
+                    self.assertEqual((await client.get(endpoint)).json()["text"], f"{n} finished")
+                    await store.drop(sid, expected=buf)
+                    recovered = (await client.get(endpoint)).json()
+                    self.assertTrue(recovered["archived"])
+                    self.assertEqual(recovered["text"], f"{n} finished")
+                self.assertEqual((await client.post(url)).status_code, 409)
+
+    async def test_fork_capacity_and_abort_do_not_cancel_the_kept_reply(self):
+        from resumable import BufferCapacityError, ResumableStore
+
+        store = ResumableStore()
+        old, _ = await store.acquire("req-fingerprint", "req-fingerprint", "model", "stream")
+        old.live_request_id = "old"
+        await store.keep_live_request("old", fork_on_roll=True)
+        with patch("resumable.max_streams", return_value=1), self.assertRaises(BufferCapacityError):
+            await store.acquire("req-fingerprint", "req-fingerprint", "model", "stream")
+        new, fresh = await store.acquire("cid-echoed", "req-fingerprint", "model", "stream", resume_id=old.id)
+        self.assertTrue(fresh)
+        self.assertNotEqual(old.id, new.id)
+        replay, fresh = await store.acquire("req-fingerprint", "req-fingerprint", "model", "stream")
+        self.assertFalse(fresh)
+        self.assertIs(replay, new)
+        new.live_request_id = "new"
+        self.assertTrue(await store.cancel_live_request("new"))
+        self.assertIsNone(await store.get(new.id))
+        self.assertIs(await store.get(old.id), old)
+        self.assertFalse(old.done)
+
+    async def test_unary_kept_before_first_word_runs_alongside_identical_new_roll(self):
+        from fastapi.responses import JSONResponse
+        from resumable import ResumableStore
+        from routes import admin_api as admin, chat_api as chat
+
+        store = ResumableStore()
+        bound = [asyncio.Event(), asyncio.Event()]
+        release = [asyncio.Event(), asyncio.Event()]
+        ids = []
+        async def upstream(_, detached):
+            index = len(ids)
+            ids.append(detached.bind_live_request(f"request-{index}"))
+            bound[index].set()
+            await release[index].wait()
+            return JSONResponse({"choices": [{"message": {"content": f"reply {index}"}}]})
+
+        completion = OpenAIRequest(model="example", stream=False, messages=[])
+        async def disconnected():
+            return True
+        away = SimpleNamespace(headers={}, is_disconnected=disconnected)
+        with patch.object(chat, "_call_upstream", side_effect=upstream), \
+             patch.object(chat, "resumable_store", store), patch.object(admin, "resumable_store", store):
+            first = asyncio.create_task(chat._resumable_json(away, completion, "fixture"))
+            await asyncio.wait_for(bound[0].wait(), 2)
+            await admin.keep_and_fork_api("request-0", True)
+            self.assertEqual((await asyncio.wait_for(first, 2)).status_code, 499)
+            second = asyncio.create_task(chat._resumable_json(away, completion, "fixture"))
+            await asyncio.wait_for(bound[1].wait(), 2)
+            self.assertNotEqual(*ids)
+            release[1].set()
+            self.assertEqual((await asyncio.wait_for(second, 2)).status_code, 200)
+            self.assertFalse((await store.get(ids[0])).done)
+            release[0].set()
+            for index, sid in enumerate(ids):
+                page = await admin.get_reply_buffer_api(sid, 0, 2, None, True)
+                self.assertEqual(json.loads(page.body)["text"], f"reply {index}")
 
     async def test_console_keep_running_retains_only_the_selected_stream_before_first_output(self):
         from fastapi.responses import StreamingResponse
@@ -934,56 +1066,12 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(calls, 1)
 
-    async def test_manual_resend_replaces_pending_call_without_spending_auto_retries(self):
-        import httpx
-        from fastapi import FastAPI
-        from routes import admin_api
-        from live_tracker import live_tracker
-
-        app = FastAPI()
-        app.include_router(admin_api.router)
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as admin:
-            admin.cookies.set(admin_api.AUTH_COOKIE, admin_api._issue_session())
-            for stream, fake in ((True, False), (True, True), (False, False)):
-                with self.subTest(stream=stream, fake=fake):
-                    started = asyncio.Event()
-                    closed = asyncio.Event()
-
-                    async def stall():
-                        started.set()
-                        try:
-                            await asyncio.Future()
-                        finally:
-                            closed.set()
-
-                    run = asyncio.create_task(self.run_stream(
-                        [[stall], [self.sdk_chunk("replacement", "STOP")]], stream=stream,
-                        fake_stream=fake, retry_settings=(0, 0), key_count=2,
-                    ))
-                    try:
-                        await asyncio.wait_for(started.wait(), 3)
-                        active, = live_tracker.snapshot()
-                        self.assertTrue(active["can_retry"])
-                        url = f"/api/live/{active['req_id']}/retry?generation=0"
-                        self.assertTrue((await admin.post(url)).is_success)
-                        self.assertEqual((await admin.post(url)).status_code, 409)
-                        calls, reply = await asyncio.wait_for(run, 5)
-                        self.assertEqual(calls, 2)
-                        self.assertIn("replacement", reply)
-                        self.assertTrue(closed.is_set())
-                    finally:
-                        if not run.done():
-                            run.cancel()
-                            await asyncio.gather(run, return_exceptions=True)
-
-    async def test_delivered_text_blocks_resend_and_counts_actual_characters(self):
+    async def test_delivered_text_counts_actual_characters(self):
         from live_tracker import live_tracker
 
         async def inspect():
             active, = live_tracker.snapshot()
             self.assertEqual(active["chars"], len("正文 abc"))
-            self.assertFalse(active["can_retry"])
-            self.assertFalse(live_tracker.request_resend(active["req_id"], active["retry_generation"]))
             return self.sdk_chunk("!", "STOP")
 
         calls, _ = await self.run_stream([[self.sdk_chunk("正文 abc"), inspect]])

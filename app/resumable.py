@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import secrets
 import json
 import sqlite3
 import time
@@ -114,6 +115,10 @@ def make_keepalive_sse(model: str) -> str:
     return f"data: {json.dumps(keep_alive_data, ensure_ascii=False)}\n\n"
 
 
+class BufferCapacityError(Exception):
+    pass
+
+
 class ResumableBuffer:
     """一次回复的服务端权威副本（有序、带序号、可多次读取）。"""
 
@@ -143,6 +148,9 @@ class ResumableBuffer:
         self.readers = 0
         self.last_reader_left_at: Optional[float] = None
         self.keep_on_disconnect = False
+        self.fork_on_roll = False
+        self.request_key = stream_id
+        self.body_key = stream_id
         self._cond = asyncio.Condition()
 
     async def append(self, frame: str, payload: Optional[dict] = None) -> int:
@@ -301,6 +309,7 @@ class ResumableBuffer:
             "tool_call_chunks": self.tool_call_chunks,
             "readers": self.readers,
             "keep_on_disconnect": self.keep_on_disconnect,
+            "fork_on_roll": self.fork_on_roll,
             "created_at": self.created_at,
             "finished_at": self.finished_at,
             "age_seconds": round(time.time() - self.created_at, 1),
@@ -330,15 +339,34 @@ class ResumableStore:
             await self._evict_locked()
             return buf
 
-    async def create_if_absent(self, stream_id: str, model: str = "",
-                               kind: str = "stream") -> Tuple[ResumableBuffer, bool]:
+    async def acquire(self, request_key: str, body_key: str, model: str, kind: str,
+                      *, resume: bool = False, resume_id: str = "") -> Tuple[ResumableBuffer, bool]:
+        # Match a POST by request contents, but address each generation independently.
         async with self._lock:
-            buf = self._buffers.get(stream_id)
+            named = self._buffers.get(resume_id)
+            if named is not None and named.body_key == body_key and named.kind == kind:
+                if resume:
+                    named.last_access = time.time()
+                    return named, False
+                request_key = named.request_key
+            buf = next((item for item in reversed(self._buffers.values())
+                        if item.request_key == request_key and item.kind == kind
+                        and (resume or not item.fork_on_roll)), None)
             if buf is not None:
-                buf.last_access = time.time()
-                return buf, False
-            buf = ResumableBuffer(stream_id, model=model, kind=kind)
-            self._buffers[stream_id] = buf
+                reusable = not buf.done or (not buf.fully_delivered and buf.status == "done"
+                                            and (kind == "json" or buf.has_model_output))
+                if resume or reusable:
+                    buf.last_access = time.time()
+                    return buf, False
+                # Ordinary completed replies keep the existing re-roll semantics.
+                self._buffers.pop(buf.id)
+            if sum(item.fork_on_roll and not item.done for item in self._buffers.values()) >= max_streams():
+                raise BufferCapacityError("缓冲已被保留中的回复占满，请增加续传缓冲最大条数或等待一条结束。")
+            prefix = request_key.partition("-")[0]
+            buf = ResumableBuffer(f"{prefix}-{secrets.token_hex(16)}", model=model, kind=kind)
+            buf.request_key = request_key
+            buf.body_key = body_key
+            self._buffers[buf.id] = buf
             await self._evict_locked()
             return buf, True
 
@@ -354,11 +382,13 @@ class ResumableStore:
             self._cancel_pump_locked(stream_id)
             return self._buffers.pop(stream_id, None) is not None
 
-    async def keep_live_request(self, req_id: str) -> Optional[str]:
+    async def keep_live_request(self, req_id: str, *, fork_on_roll: bool = False) -> Optional[str]:
         async with self._lock:
             for buf in self._buffers.values():
                 if buf.live_request_id == req_id and not buf.done:
                     buf.keep_on_disconnect = True
+                    if fork_on_roll:
+                        buf.fork_on_roll = True
                     return buf.id
         return None
 
@@ -425,7 +455,10 @@ class ResumableStore:
             if removed_buf is not None:
                 total_bytes -= removed_buf.byte_size
         while len(self._buffers) > limit:
-            oldest = min(self._buffers.values(), key=lambda x: x.created_at)
+            eligible = (buf for buf in self._buffers.values() if not buf.fork_on_roll)
+            oldest = min(eligible, key=lambda x: x.created_at, default=None)
+            if oldest is None:
+                break
             self._cancel_pump_locked(oldest.id)
             self._buffers.pop(oldest.id, None)
 
@@ -446,7 +479,7 @@ class ResumableStore:
                     self._cancel_pump_locked(sid)
                     self._buffers.pop(sid, None)
                     removed += 1
-                elif buf.done and buf.fully_delivered and (now - (buf.delivered_at or ref)) > delivered_ttl:
+                elif buf.done and buf.fully_delivered and not buf.fork_on_roll and (now - (buf.delivered_at or ref)) > delivered_ttl:
                     self._cancel_pump_locked(sid)
                     self._buffers.pop(sid, None)
                     removed += 1

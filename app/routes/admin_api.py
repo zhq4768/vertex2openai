@@ -251,7 +251,8 @@ async def get_live_requests_api(_auth: bool = Depends(require_auth)):
             buf = buffers.get(item["req_id"])
             if buf is not None:
                 item["reply_buffer"] = {"id": buf["id"], "created_at": buf["created_at"],
-                                        "keep_on_disconnect": buf["keep_on_disconnect"], "done": buf["done"]}
+                                        "keep_on_disconnect": buf["keep_on_disconnect"], "done": buf["done"],
+                                        "fork_on_roll": buf["fork_on_roll"]}
     return JSONResponse(content={"active": items, "count": len(items)})
 
 
@@ -307,11 +308,12 @@ async def keep_live_request_api(req_id: str, _auth: bool = Depends(require_auth)
     return {"id": stream_id}
 
 
-@router.post("/api/live/{req_id}/retry")
-async def retry_live_request_api(req_id: str, generation: int, _auth: bool = Depends(require_auth)):
-    if not live_tracker.request_resend(req_id, generation):
-        raise HTTPException(409, "请求已开始交付、已重发或已结束。")
-    return {"ok": True}
+@router.post("/api/live/{req_id}/keep-and-fork")
+async def keep_and_fork_api(req_id: str, _auth: bool = Depends(require_auth)):
+    stream_id = await resumable_store.keep_live_request(req_id, fork_on_roll=True)
+    if stream_id is None:
+        raise HTTPException(409, "这条回复已结束或没有可保留的缓冲。")
+    return {"id": stream_id}
 
 
 @router.post("/api/live/{req_id}/abort")

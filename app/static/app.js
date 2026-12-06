@@ -1164,7 +1164,6 @@
         ? `<span class="num secondary-note">总耗时 ${Number(it.elapsed_sec || 0).toFixed(1)}s</span>
            <span class="pill num" title="30 秒内若有新请求会立即切换，无新请求将自动收起">${Number(it.linger_remain || 30)}s 后收起</span>`
         : `<span class="num secondary-note">已耗时 ${Number(it.elapsed_sec || 0).toFixed(1)}s</span>
-           <button type="button" class="btn btn-ghost btn-sm" ${it.can_retry ? "" : "disabled"} title="结束当前尝试，在同一缓冲中重新请求" onclick="retryLiveReq(this, '${escHtml(it.req_id)}', ${Number(it.retry_generation) || 0})">首字前重发</button>
            <button type="button" class="btn btn-danger-soft btn-sm" ${it.aborted ? "disabled" : ""} title="停止上游生成并清除这条请求的缓冲" onclick="abortLiveReq('${escHtml(it.req_id)}')">
              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
              ${it.aborted ? "中止中…" : "中止请求"}
@@ -1172,9 +1171,13 @@
       const reply = it.reply_buffer;
       const recoverButton = reply ? `<button type="button" class="btn btn-ghost btn-sm" data-reply-buffer="${escHtml(reply.id)}" data-created-at="${Number(reply.created_at)}">取回正文</button>` : "";
       const bufferIdButton = reply ? `<button type="button" class="pill mono reply-buffer-id" data-copy-reply-id="${escHtml(reply.id)}" title="复制完整缓冲 ID" translate="no">${escHtml(reply.id)}</button>` : "";
+      let forkButton = "";
       let keepButton = "";
       if (reply && !reply.done && !isFin && !it.aborted) {
-        keepButton = reply.keep_on_disconnect
+        forkButton = reply.fork_on_roll
+          ? '<span class="pill success">已保留，重抽将另开</span>'
+          : `<button type="button" class="btn btn-ghost btn-sm" data-fork-live="${escHtml(it.req_id)}">保留这条，下次 roll 另开</button>`;
+        keepButton = reply.fork_on_roll ? "" : reply.keep_on_disconnect
           ? `<span class="pill success">断开后继续已开启</span>`
           : `<button type="button" class="btn btn-ghost btn-sm" data-keep-live="${escHtml(it.req_id)}" title="开启后可以在酒馆点停止，快速 V 会继续生成">断开后继续</button>`;
       }
@@ -1191,7 +1194,7 @@
               ${it.retries > 0 ? `<span class="pill warning">重试 ×${it.retries}</span>` : ""}
               ${bufferIdButton}
             </div>
-            <div class="flex-row">${keepButton}${recoverButton}${rightCtrl}</div>
+            <div class="flex-row">${keepButton}${forkButton}${recoverButton}${rightCtrl}</div>
           </div>
           <div class="pulse-steps">
             <div class="pulse-step ${s0Cls}">
@@ -1217,18 +1220,6 @@
     wrap.classList.add("open");
   }
 
-  window.retryLiveReq = async function (button, id, generation) {
-    button.disabled = true;
-    try {
-      const response = await apiFetch(`/api/live/${encodeURIComponent(id)}/retry?generation=${generation}`, { method: "POST" });
-      showToast(response.ok ? "已请求重发，酒馆仍跟随这条回复。" : "当前请求状态已变化，请查看最新进度。");
-    } catch {
-      showToast("重发请求未确认，请查看最新进度。", { type: "error" });
-    } finally {
-      fetchLive();
-    }
-  };
-
   window.abortLiveReq = async function (reqId) {
     try {
       const r = await apiFetch("/api/live/" + encodeURIComponent(reqId) + "/abort", { method: "POST" });
@@ -1243,12 +1234,13 @@
   async function keepLiveRequest(button) {
     button.disabled = true;
     try {
-      const id = encodeURIComponent(button.dataset.keepLive);
-      const response = await apiFetch(`/api/live/${id}/keep-running`, { method: "POST" });
+      const fork = Boolean(button.dataset.forkLive);
+      const id = encodeURIComponent(button.dataset.forkLive || button.dataset.keepLive);
+      const response = await apiFetch(`/api/live/${id}/${fork ? "keep-and-fork" : "keep-running"}`, { method: "POST" });
       if (!response.ok) {
         showToast("这条请求已结束或缓冲不可用。", { type: "error" });
       } else {
-        showToast("已开启后台继续，现在可以在酒馆点停止。");
+        showToast(fork ? "已保留。现在回酒馆点停止，再 roll 就会另开一条。" : "已开启后台继续，现在可以在酒馆点停止。");
       }
       fetchLive();
     } catch (err) {
@@ -1330,9 +1322,9 @@
 
   $("openReplyRecovery").addEventListener("click", openReplyRecovery);
   $("pulseStack").addEventListener("click", async (event) => {
-    const button = event.target.closest("[data-reply-buffer], [data-keep-live], [data-copy-reply-id]");
+    const button = event.target.closest("[data-reply-buffer], [data-keep-live], [data-fork-live], [data-copy-reply-id]");
     if (!button) return;
-    if (button.dataset.keepLive) {
+    if (button.dataset.keepLive || button.dataset.forkLive) {
       await keepLiveRequest(button);
       return;
     }

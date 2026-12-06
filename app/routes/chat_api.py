@@ -14,6 +14,7 @@ from model_capabilities import express_unary_long_decode_budget
 
 from resumable import (
     resumable_store,
+    BufferCapacityError,
     compute_stream_id,
     is_enabled as resumable_enabled,
     DetachedRequest,
@@ -99,23 +100,20 @@ def _console_cancelled_response() -> JSONResponse:
         499, "控制台已中止请求。", "client_closed_request"))
 
 
-async def _resumable_stream(fastapi_request: Request, request_obj: OpenAIRequest, api_key: str):
-    stream_id, id_src = compute_stream_id(
-        fastapi_request.headers, api_key or "", _request_fingerprint(request_obj))
-    start = _resume_start_seq(fastapi_request)
-    has_explicit_resume_cursor = start > 0 or fastapi_request.query_params.get("resume_from") == "0"
+async def _acquire_buffer(request: Request, completion: OpenAIRequest, api_key: str, kind: str):
+    fingerprint = _request_fingerprint(completion)
+    key, source = compute_stream_id(request.headers, api_key or "", fingerprint)
+    body_key = key if key.startswith("req-") else compute_stream_id({}, api_key or "", fingerprint)[0]
+    resume = kind == "stream" and (_resume_start_seq(request) > 0 or request.query_params.get("resume_from") == "0")
+    buf, new = await resumable_store.acquire(key, body_key, completion.model, kind, resume=resume,
+                                             resume_id=request.headers.get("x-resume-id", ""))
+    return buf, new, source
 
-    buf, is_new = await resumable_store.create_if_absent(
-        stream_id, model=request_obj.model, kind="stream")
-    if not is_new and (
-        buf.kind != "stream"
-        or (buf.done and not has_explicit_resume_cursor and (
-            buf.fully_delivered or buf.status == "error" or not buf.has_model_output
-        ))
-    ):
-        await resumable_store.drop(stream_id, expected=buf)
-        buf, is_new = await resumable_store.create_if_absent(
-            stream_id, model=request_obj.model, kind="stream")
+
+async def _resumable_stream(fastapi_request: Request, request_obj: OpenAIRequest, api_key: str):
+    buf, is_new, id_src = await _acquire_buffer(fastapi_request, request_obj, api_key, "stream")
+    stream_id = buf.id
+    start = _resume_start_seq(fastapi_request)
     if not is_new:
         print(f"↩️ [续传命中] {stream_id}（{id_src}）：直接重放/续传，不再请求上游。")
         return StreamingResponse(
@@ -166,20 +164,8 @@ def _json_wait_seconds(request_obj: OpenAIRequest) -> int:
 
 
 async def _resumable_json(fastapi_request: Request, request_obj: OpenAIRequest, api_key: str):
-    stream_id, id_src = compute_stream_id(
-        fastapi_request.headers, api_key or "", _request_fingerprint(request_obj))
-
-    buf, is_new = await resumable_store.create_if_absent(
-        stream_id, model=request_obj.model, kind="json")
-    if not is_new and (
-        buf.kind != "json"
-        or buf.fully_delivered
-        or buf.status == "error"
-        or buf.status_code >= 400
-    ):
-        await resumable_store.drop(stream_id, expected=buf)
-        buf, is_new = await resumable_store.create_if_absent(
-            stream_id, model=request_obj.model, kind="json")
+    buf, is_new, id_src = await _acquire_buffer(fastapi_request, request_obj, api_key, "json")
+    stream_id = buf.id
 
     wait_seconds = _json_wait_seconds(request_obj)
 
@@ -291,6 +277,8 @@ async def chat_completions(fastapi_request: Request, request: OpenAIRequest, api
                 return await _resumable_stream(fastapi_request, request, api_key)
             return await _resumable_json(fastapi_request, request, api_key)
         return await _call_upstream(request, fastapi_request)
+    except BufferCapacityError as e:
+        return JSONResponse(status_code=503, content=create_openai_error_response(503, str(e), "buffer_capacity"))
     except Exception as e:
         code, msg = extract_upstream_error(e)
         channel = "Studio(Cookie)" if app_state.is_web_proxy_enabled() else "Express(API Key)"
