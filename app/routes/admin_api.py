@@ -366,6 +366,11 @@ async def update_settings_api(request: Request, _auth: bool = Depends(require_au
         patch = {}
     if not isinstance(patch, dict):
         return JSONResponse(status_code=400, content={"error": "请求体必须是 JSON 对象。"})
+    if "express_location_fallbacks" in patch:
+        try:
+            patch["express_location_fallbacks"] = ", ".join(config.fallback_regions(patch["express_location_fallbacks"]))
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"error": str(exc)})
     if "express_priority_paygo" in patch and not isinstance(patch["express_priority_paygo"], bool):
         raise HTTPException(400, "Priority 开关需要布尔值。")
     for key in config.GENERATION_TIMING_RANGES.keys() & patch.keys():

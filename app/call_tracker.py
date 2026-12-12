@@ -246,6 +246,7 @@ class CallTraceTracker:
         self.saw_continuation_token = False
         self.text_continuation_segments = 0
         self.text_segment_usage: list[dict[str, Any]] = []
+        self._reset_delivery()
         msgs = getattr(request_obj, "messages", None) or []
         rough_prefill = bool(
             msgs
@@ -399,8 +400,53 @@ class CallTraceTracker:
         self.upstream_started = True
         self.sent_max_tokens = max_tokens
 
+    def _reset_delivery(self):
+        self.route = ""
+        self.initial_prompt = self.initial_cached = 0
+        self.first_body_sec = self.last_body_at = None
+        self.max_body_gap = 0.0
+        self.hops = 0
+
+    def note_route(self, model, tool):
+        region = model.split("/locations/", 1)[1].split("/", 1)[0] if "/locations/" in model else "默认端点"
+        self.route = f"{region} · {tool or '普通传输'}"
+        live_tracker.update(self.req_id, route=self.route, sandbox_active=bool(tool))
+
+    def note_stream_trace(self, trace):
+        if not self.hops:
+            self.initial_prompt, self.initial_cached = trace.initial_prompt, trace.initial_cached
+        self.hops += max(1, trace.generated_hops)
+        if trace.first_body_at is not None:
+            if self.first_body_sec is None:
+                self.first_body_sec = round(trace.first_body_at - trace.started, 2)
+            if self.last_body_at is not None:
+                self.max_body_gap = max(self.max_body_gap, trace.first_body_at - self.last_body_at)
+            self.last_body_at = trace.last_body_at
+        self.max_body_gap = max(self.max_body_gap, trace.max_body_gap)
+
+    def client_usage(self, prompt, completion, total, cached, thoughts, response=None):
+        # Only adapt the wire response. The recorder and metrics retain all upstream input.
+        if response is not None:
+            um = getattr(response, "usage_metadata", None)
+            self.initial_prompt = _um_get_int(um, "initial_prompt_token_count", "initialPromptTokenCount") or 0
+        if 0 < self.initial_prompt < prompt:
+            prompt = self.initial_prompt
+            total = prompt + completion
+            cached = self.initial_cached
+        result = {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": total}
+        if cached and prompt:
+            result["prompt_tokens_details"] = {"cached_tokens": min(prompt, cached)}
+        if thoughts:
+            result["completion_tokens_details"] = {"reasoning_tokens": thoughts}
+        return result
+
     def output_diagnostics(self) -> dict:
         return {
+            "route": self.route,
+            "initial_prompt_tokens": self.initial_prompt or None,
+            "first_upstream_body_sec": self.first_body_sec,
+            "max_body_gap_sec": round(self.max_body_gap, 2),
+            "stream_hops": self.hops,
             "buffer_id": self.buffer_id,
             "requested_max_tokens": self.requested_max_tokens,
             "max_tokens_source": self.max_tokens_source if self.requested_max_tokens is not None else "",
@@ -426,6 +472,7 @@ class CallTraceTracker:
         self.saw_continuation_token = False
         self.text_continuation_segments = 0
         self.text_segment_usage.clear()
+        self._reset_delivery()
         short = _short_cred_name(target)
         ch = "cookie" if target.get("channel") == "cookie" else "express"
         self.last_cred_short = short
@@ -445,6 +492,7 @@ class CallTraceTracker:
         live_tracker.update(
             self.req_id,
             channel=ch,
+            route="",
             cred_label=short,
             project_id=pid,
             phase="connecting",

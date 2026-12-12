@@ -36,7 +36,7 @@
 
   const GENERATION_TIMING_KEYS = Array.from(document.querySelectorAll("[data-generation-timing]"), el => el.id);
   const GLOBAL_KEYS = [
-    "express_location", "express_priority_paygo", "retry_max", "retry_backoff_seconds", "cross_channel_fallback",
+    "express_location", "express_location_fallbacks", "express_priority_paygo", "retry_max", "retry_backoff_seconds", "cross_channel_fallback",
     "img_compress_enabled", "img_compress_max_dim", "img_compress_max_mb", "img_compress_quality",
     "fake_streaming", "fake_streaming_interval",
     "resumable_enabled", "resumable_ttl_seconds", "resumable_max_streams",
@@ -1128,13 +1128,13 @@
       const bodyIdle = Number(it.body_idle_sec || 0);
       const bodyStatus = !isFin && bodyIdle >= 10
         ? ` · 距上次出字 ${Math.floor(bodyIdle)} 秒`
-        : (it.tps_est ? ` · ≈${it.tps_est} tok/s` : "");
+        : (it.tps_est ? ` · 按字符估算 ${it.tps_est} tok/s` : "");
       const s2Txt = it.chars > 0
         ? `${fmtNum(it.chars)} 字符${bodyStatus}`
         : (isFin ? (st === "error" ? "未产出正文" : "已结束") : (it.is_stream ? "等待正文首字" : "整包生成中"));
 
       let s3Title = "4. 通道守护";
-      let s3Txt = it.sandbox_active ? "正文工具流式守护" : "原生直出";
+      let s3Txt = it.route ? escHtml(it.route) : (it.sandbox_active ? "正文工具流式守护" : "原生直出");
       if (isFin) {
         s3Title = "4. 完成状态";
         const frTxt = escHtml(it.finish_reason || (st === "ok" ? "STOP" : st.toUpperCase()));
@@ -2106,6 +2106,7 @@
     return {
       express_priority_paygo: Boolean(getElVal("express_priority_paygo")),
       express_location: getElVal("express_location"),
+      express_location_fallbacks: getElVal("express_location_fallbacks"),
       img_compress_enabled: Boolean(getElVal("img_compress_enabled")),
       img_compress_max_dim: numOr("img_compress_max_dim", 1536),
       img_compress_max_mb: numOr("img_compress_max_mb", 1.5),
@@ -2910,6 +2911,11 @@
     const budget = n => n == null ? "由上游决定" : `${fmtNum(n)} tokens`;
     const rows = [`输出预算：请求 ${budget(r.requested_max_tokens)} · 实际请求 ${budget(r.sent_max_tokens)}`];
     if (r.buffer_id) rows.push("缓冲 ID · " + escHtml(r.buffer_id));
+    if (r.route) rows.push("实际路由 · " + escHtml(r.route));
+    if (r.first_upstream_body_sec != null) rows.push(`上游正文或工具参数 · 首包 ${Number(r.first_upstream_body_sec)} 秒 · 最长间隔 ${Number(r.max_body_gap_sec)} 秒 · 共 ${Number(r.stream_hops)} 段`);
+    if (r.initial_prompt_tokens && r.initial_prompt_tokens < r.p_tk)
+      rows.push(`首段上下文 ${fmtNum(r.initial_prompt_tokens)} tokens · 上游累计输入 ${fmtNum(r.p_tk)} tokens（含续接）`);
+    if (r.tps) rows.push(`结束后速度 · ${r.tps_approx ? "估算" : "按上游回传用量计算"} ${Number(r.tps).toFixed(1)} tok/s`);
     if (r.unary_long_decode) rows.push("Long Decode：SDK 自动续接一元响应");
     else if (r.saw_continuation_token) rows.push("Long Decode：收到上游检查点");
     if (r.tag_stop_reason) rows.push("标签截停：" + escHtml(r.tag_stop_reason));

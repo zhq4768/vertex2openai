@@ -902,7 +902,7 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
     async def run_stream(self, sequences, *, output_limit=None, record_sink=None, model_settings=None,
                          timings=None, stream=True, fake_stream=False, expect_timeout_minutes=10,
                          request_fields=None, outbound=None, expect_client_builds=None, sdk_models=None,
-                         retry_settings=(1, 0), key_count=1):
+                         retry_settings=(1, 0), key_count=1, attempted_regions=None):
         import httpx
         from fastapi import FastAPI
         import routes.chat_api as chat
@@ -976,7 +976,55 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
             [call.kwargs["timeout_minutes"] for call in build_spec.call_args_list],
             [expect_timeout_minutes] * (models.calls if expect_client_builds is None else expect_client_builds),
         )
+        if attempted_regions is not None:
+            attempted_regions.extend(c.args[0]["inj_settings"].get("express_location") for c in build_spec.call_args_list)
         return models.calls, response.text
+
+    def test_fallback_regions_validate_and_normalize(self):
+        from config import fallback_regions
+        self.assertEqual(fallback_regions("US，us, eu"), ["us", "eu"])
+        self.assertEqual(fallback_regions(""), [])
+        for bad in ("us,eu,global", "../x", 42, "us/x", "x x"):
+            with self.assertRaises(ValueError):
+                fallback_regions(bad)
+
+    async def test_backup_regions_require_full_key_cycle_in_all_modes(self):
+        from google.genai.errors import ClientError, ServerError
+        for stream, fake in [(True, False), (False, False), (True, True)]:
+            for value, expected in [("", ["global"] * 5), ("us,eu", ["global", "global", "us", "us", "eu"])]:
+                with self.subTest(stream=stream, fake=fake, regions=value):
+                    settings = {"express_location": "global", "express_location_fallbacks": value}
+                    attempts = []
+                    failures = [[ClientError(429, {"message": "fixture"})], [ServerError(503, {"message": "fixture"})]]
+                    calls, output = await self.run_stream(failures * 2 + [[self.sdk_chunk("ok", "STOP")]],
+                        stream=stream, fake_stream=fake, retry_settings=(4, 0), key_count=2, model_settings=settings,
+                        attempted_regions=attempts)
+                    self.assertEqual(attempts, expected)
+                    self.assertEqual(settings["express_location"], "global")
+
+    async def test_unary_and_fake_preserve_first_prompt_and_total_accounting(self):
+        from google.genai import types
+        from logger import CallRecorder
+        for fake in [False, True]:
+            recorder = CallRecorder()
+            result = self.sdk_chunk("OK", "STOP")
+            result.usage_metadata = types.GenerateContentResponseUsageMetadata(
+                prompt_token_count=260, cached_content_token_count=120, candidates_token_count=20, total_token_count=280)
+            result.usage_metadata._initial_prompt_token_count = 100
+            _, text = await self.run_stream([[result]], stream=fake, fake_stream=fake,
+                record_sink=recorder, request_fields={"stream_options": {"include_usage": True}})
+            events = [json.loads(line[6:]) for line in text.splitlines() if line.startswith("data: {")] if fake else [json.loads(text)]
+            usage = next(e["usage"] for e in events if e.get("usage"))
+            self.assertEqual(usage, {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120})
+            self.assertEqual(recorder.get_payload()["records"][0]["p_tk"], 260)
+
+    def test_upstream_gap_excludes_time_before_first_body(self):
+        from express_resume import StreamTrace
+        trace = StreamTrace(0)
+        with patch("express_resume.time.monotonic", side_effect=[40, 44, 58]):
+            for _ in range(3):
+                trace.observe_body(quiet=True)
+        self.assertEqual((trace.first_body_at, trace.max_body_gap), (40, 14))
 
     async def test_congestion_retries_back_off_for_each_credential_in_all_express_modes(self):
         from google.genai.errors import ClientError, ServerError
@@ -1253,6 +1301,7 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
         first = " ".join(f"第{i}号站台的蓝灯还亮着。" for i in range(210)) + " " + first
         recorder, outbound = CallRecorder(), []
         fields = self.tavern_fields()
+        fields["stream_options"] = {"include_usage": True}
         fields["messages"] = [
             {"role": "system", "content": "Preset and character settings."},
             {"role": "user", "content": "The first conversation turn."},
@@ -1310,6 +1359,12 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(record["saw_continuation_token"])
         self.assertEqual((record["p_tk"], record["th_tk"], record["out_tk"]), (360, 6, 30))
         self.assertEqual(record["cached_tk"], 36)
+        usage = next(event["usage"] for event in events if event.get("usage"))
+        self.assertEqual((usage["prompt_tokens"], usage["completion_tokens"], usage["total_tokens"]), (100, 36, 136))
+        self.assertEqual(usage["prompt_tokens_details"]["cached_tokens"], 10)
+        self.assertEqual(record["initial_prompt_tokens"], 100)
+        self.assertIn("response_body", record["route"])
+        self.assertEqual(record["stream_hops"], 3)
         self.assertEqual(record["out_chars"], len(first + second + third))
         self.assertEqual([stage["out_chars"] for stage in record["text_segment_usage"]],
                          [len(first), len(second), len(third)])
@@ -1428,6 +1483,27 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("".join(choice["delta"].get("content") or "" for choice in choices), first + second + third)
         self.assertEqual([choice["finish_reason"] for choice in choices if choice["finish_reason"]], ["stop"])
         self.assertEqual(output.count("data: [DONE]"), 1)
+
+    async def test_native_checkpoint_first_input_excludes_refill(self):
+        from google.genai import types
+        from logger import CallRecorder
+        recorder = CallRecorder()
+        def counted(text, reason, prompt):
+            frame = self.sdk_chunk(text, reason)
+            if reason == "CONTINUATION":
+                frame.candidates[0].continuation_token = b"fixture"
+            frame.usage_metadata = types.GenerateContentResponseUsageMetadata(
+                prompt_token_count=prompt, candidates_token_count=5, total_token_count=prompt + 5)
+            return frame
+        _, output = await self.run_stream(
+            [[counted("hello", "CONTINUATION", 60)], [counted("world", "STOP", 65)]],
+            output_limit=120000, record_sink=recorder, expect_client_builds=1,
+            request_fields={"stream_options": {"include_usage": True}})
+        events = [json.loads(line[6:]) for line in output.splitlines() if line.startswith("data: {")]
+        usage = next(e["usage"] for e in events if e.get("usage"))
+        self.assertEqual((usage["prompt_tokens"], usage["total_tokens"]), (60, 70))
+        record = recorder.get_payload()["records"][0]
+        self.assertEqual((record["stream_hops"], record["p_tk"]), (2, 125))
 
     async def test_stale_checkpoint_does_not_replay_already_delivered_arguments(self):
         import httpx

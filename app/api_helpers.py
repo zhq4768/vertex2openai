@@ -1604,6 +1604,29 @@ async def execute_unified_completion(
             tracker.finalize_error(getattr(init_err_resp, "status_code", 400), "请求参数校验失败", preflight=True)
             return init_err_resp
 
+    # Per-request state. Switching only happens in the outer, pre-output retry loop.
+    settings = (express_ctx or {}).get("inj_settings", {})
+    primary_region = str(settings.get("express_location", "") or "").strip()
+    try:
+        backups = app_config.fallback_regions(settings.get("express_location_fallbacks", ""))
+    except ValueError:
+        backups = []
+    region_pool = [primary_region] + [r for r in backups if r != primary_region]
+    region_index = 0
+    congested_keys: set[str] = set()
+    pinned_keys = {t["id"] for t in base_targets if t["channel"] == "express"
+                   and (t.get("key_record") or {}).get("project_id")}
+    cfg = (express_ctx or {}).get("gen_config_dict", {})
+    if (forced_target or not primary_region or "/" in (express_ctx or {}).get("base_model_name", "")
+            or cfg.get("cached_content") or cfg.get("cachedContent") or cfg.get("continuation_token")
+            or getattr(request_obj, "cached_content", None) or getattr(request_obj, "cachedContent", None)):
+        region_pool = [primary_region]
+
+    def _regional_context(ctx, target):
+        if not region_index or target["id"] not in pinned_keys:
+            return ctx
+        return {**ctx, "inj_settings": {**ctx["inj_settings"], "express_location": region_pool[region_index]}}
+
     dead_targets: set[str] = set()
     cursor = 0
 
@@ -1649,7 +1672,7 @@ async def execute_unified_completion(
             return
         krec = t.get("key_record") or {}
         loc_v = (
-            (str(app_state.get_setting("express_location", "global") or "global").strip() or "默认")
+            (region_pool[region_index] if t["id"] in pinned_keys and primary_region else "默认")
             if t.get("channel") == "express"
             else "Studio"
         )
@@ -1673,19 +1696,27 @@ async def execute_unified_completion(
         upstream_retry_after: Optional[float] = None,
     ) -> Optional[float]:
         """限流与服务不可用按连续失败退避，其他失败沿用凭证轮换间隔。"""
-        nonlocal congestion_retries
+        nonlocal congestion_retries, region_index
         tried_target_ids_in_cycle.add(target_cur["id"])
         if err_code in (429, 503):
             if upstream_retry_after is not None and upstream_retry_after > MAX_AUTOMATIC_RETRY_WAIT:
                 print(f"⏳ [自动重试] HTTP {err_code} · 上游要求等待 {upstream_retry_after:.1f}s，"
                       f"超过自动等待上限 {MAX_AUTOMATIC_RETRY_WAIT}s，结束本轮请求。")
                 return None
+            if len(region_pool) > 1 and target_cur["id"] in pinned_keys:
+                congested_keys.add(target_cur["id"])
+                active = pinned_keys - dead_targets
+                if active and active <= congested_keys:
+                    congested_keys.clear()
+                    region_index = (region_index + 1) % len(region_pool)
+                    print(f"🌐 [区域切换] 本轮绑定项目的凭证均遇到 429/503，下次标准请求使用 {region_pool[region_index]}。")
             delay = exponential_retry_delay(
                 base_sec, congestion_retries, multiplier=backoff_multiplier, ceiling=backoff_ceiling,
             )
             congestion_retries += 1
             return max(round(delay, 2), upstream_retry_after or 0)
 
+        congested_keys.discard(target_cur["id"])
         congestion_retries = 0
         if target_nxt["id"] not in tried_target_ids_in_cycle:
             return round(random.uniform(0.30, 0.60), 2)
@@ -1769,7 +1800,7 @@ async def execute_unified_completion(
                         )
                         timeout_minutes = app_state.get_generation_timing(timeout_key)
                         spec = express_upstream.build_key_call_spec(
-                            ctx, target["key_record"], timeout_minutes=timeout_minutes,
+                            _regional_context(ctx, target), target["key_record"], timeout_minutes=timeout_minutes,
                         )
                         current_client = spec["client"]
                         model_to_call = spec["model_to_call"]
@@ -1778,6 +1809,7 @@ async def execute_unified_completion(
                         prefill_text = ctx["prefill_text"]
                         exp_req_obj = ctx["request_obj"]
                         synth_tool_name = ctx.get("synthetic_tool_name", "")
+                        tracker.note_route(model_to_call, synth_tool_name)
 
                         print(
                             f"🚀 [上游请求] 正在使用 [{target['label']}] 调用 {model_to_call}"
@@ -1844,6 +1876,7 @@ async def execute_unified_completion(
                                             print(f"↩️ [上游端点回退] [{target['label']}] 钉定路径 {model_to_call} 失败（{pin_msg[:600]}），"
                                                   f"立即退回默认路由 {fallback_model} 重试一次。")
                                             model_to_call = fallback_model
+                                            tracker.note_route(model_to_call, synth_tool_name)
                                             current_client = fallback_client_factory()
                                             continue
                                         raise
@@ -1889,16 +1922,10 @@ async def execute_unified_completion(
                                 _raw_gen_chars = len(_msg0.get("content") or "")
                                 usage_info = _record_usage(raw_gemini_response, visible_chars=_raw_gen_chars)
                                 if usage_info["prompt_tokens"] or usage_info["completion_tokens"]:
-                                    _u_fake: Dict[str, Any] = {
-                                        "prompt_tokens": usage_info["prompt_tokens"],
-                                        "completion_tokens": usage_info["completion_tokens"],
-                                        "total_tokens": usage_info["total_tokens"],
-                                    }
-                                    if usage_info.get("cached_tokens", 0) > 0:
-                                        _u_fake["prompt_tokens_details"] = {"cached_tokens": usage_info["cached_tokens"]}
-                                    if usage_info["thoughts_tokens"] > 0:
-                                        _u_fake["completion_tokens_details"] = {"reasoning_tokens": usage_info["thoughts_tokens"]}
-                                    openai_response_dict["usage"] = _u_fake
+                                    openai_response_dict["usage"] = tracker.client_usage(
+                                        usage_info["prompt_tokens"], usage_info["completion_tokens"], usage_info["total_tokens"],
+                                        usage_info["cached_tokens"], usage_info["thoughts_tokens"], raw_gemini_response,
+                                    )
                                 _prepend_prefill(openai_response_dict, prefill_text)
 
                                 _fin0 = _ch0.get("finish_reason") or "stop"
@@ -2020,13 +2047,14 @@ async def execute_unified_completion(
                                             tracker.note_output_budget(active_stream_cfg.get("max_output_tokens"))
                                             tracker.saw_continuation_token = False
                                         tracker.raw_finish_reason = ""
-                                        native_trace = StreamTrace(stream_attempt_t0) if text_continuation else None
+                                        diagnostics = StreamTrace(stream_attempt_t0)
+                                        native_trace = diagnostics if text_continuation else None
                                         stream_gen_obj = stream_express_content(
                                             current_client.aio.models,
                                             model=model_to_call,
                                             contents=actual_prompt,
                                             config=active_stream_cfg,
-                                            trace=native_trace,
+                                            trace=native_trace, diagnostics=diagnostics,
                                             text_followup=continuing_text,
                                             retry_max=resume_retry_max,
                                             retry_interval=resume_retry_seconds,
@@ -2327,6 +2355,7 @@ async def execute_unified_completion(
                                             raw_p_max, raw_th_max, raw_out_max, raw_tool_p_max, raw_tot_max,
                                             visible_chars=_gen_only_chars,
                                         )
+                                        tracker.note_stream_trace(diagnostics)
                                         rejected_resume = native_trace.rejected_resume if native_trace else None
                                         interrupted = native_trace.interrupted if native_trace else None
                                         recovery_delay = native_trace.text_recovery_delay if native_trace else None
@@ -2493,15 +2522,9 @@ async def execute_unified_completion(
                                             stats.add_success()
 
                                         if wants_usage(exp_req_obj):
-                                            _u_dict: Dict[str, Any] = {
-                                                "prompt_tokens": final_p_tk,
-                                                "completion_tokens": final_comp_tk,
-                                                "total_tokens": final_t_tk,
-                                            }
-                                            if final_cached_tk > 0:
-                                                _u_dict["prompt_tokens_details"] = {"cached_tokens": final_cached_tk}
-                                            if final_th_tk > 0:
-                                                _u_dict["completion_tokens_details"] = {"reasoning_tokens": final_th_tk}
+                                            _u_dict = tracker.client_usage(
+                                                final_p_tk, final_comp_tk, final_t_tk, final_cached_tk, final_th_tk,
+                                            )
                                             yield make_usage_chunk(response_id_for_stream, exp_req_obj.model, _u_dict)
 
                                         yield "data: [DONE]\n\n"
@@ -2552,6 +2575,7 @@ async def execute_unified_completion(
                                             prefill_text = ctx_fb["prefill_text"]
                                             exp_req_obj = ctx_fb["request_obj"]
                                             synth_tool_name = ""
+                                            tracker.note_route(model_to_call, synth_tool_name)
                                             text_continuation = None
                                             print(
                                                 f"🩹 [抗截断自愈] 模型 {model_to_call} 在未产出可见正文前触发工具解码异常，"
@@ -2584,6 +2608,7 @@ async def execute_unified_completion(
                                             print(f"↩️ [上游端点回退] [{target['label']}] 钉定路径 {model_to_call} 失败（{pin_msg[:600]}），"
                                                   f"立即退回默认路由 {fallback_model} 重试一次。")
                                             model_to_call = fallback_model
+                                            tracker.note_route(model_to_call, synth_tool_name)
                                             current_client = fallback_client_factory()
                                             continue
                                         raise
@@ -2845,7 +2870,7 @@ async def execute_unified_completion(
                     else "express_unary_timeout_minutes"
                 )
                 timeout_minutes = app_state.get_generation_timing(timeout_key)
-                spec = express_upstream.build_key_call_spec(ctx, target["key_record"], timeout_minutes=timeout_minutes)
+                spec = express_upstream.build_key_call_spec(_regional_context(ctx, target), target["key_record"], timeout_minutes=timeout_minutes)
                 current_client = spec["client"]
                 model_to_call = spec["model_to_call"]
                 fallback_model = spec["fallback_model"]
@@ -2854,6 +2879,7 @@ async def execute_unified_completion(
                 prefill_text = ctx["prefill_text"]
                 exp_req_obj = ctx["request_obj"]
                 synth_tool_name = ctx.get("synthetic_tool_name", "")
+                tracker.note_route(model_to_call, synth_tool_name)
 
                 print(f"🚀 [上游请求] 正在使用 [{target['label']}] 调用 {model_to_call}（请求模型={request_obj.model}）。")
 
@@ -2907,6 +2933,7 @@ async def execute_unified_completion(
                                 print(f"↩️ [上游端点回退] [{target['label']}] 钉定路径 {model_to_call} 失败（{pin_msg[:600]}），"
                                       f"立即退回默认路由 {fallback_model} 重试一次。")
                                 model_to_call = fallback_model
+                                tracker.note_route(model_to_call, synth_tool_name)
                                 current_client = fallback_client_factory()
                                 continue
                             raise
@@ -2947,17 +2974,10 @@ async def execute_unified_completion(
                     _ns_raw_gen_chars = len(_ns_msg0.get("content") or "")
                     usage_info_ns = _record_usage(response_obj_call, visible_chars=_ns_raw_gen_chars)
                     if "usage" in openai_response_content:
-                        openai_response_content["usage"]["prompt_tokens"] = usage_info_ns["prompt_tokens"]
-                        openai_response_content["usage"]["completion_tokens"] = usage_info_ns["completion_tokens"]
-                        openai_response_content["usage"]["total_tokens"] = usage_info_ns["total_tokens"]
-                        if usage_info_ns.get("cached_tokens", 0) > 0:
-                            openai_response_content["usage"]["prompt_tokens_details"] = {
-                                "cached_tokens": usage_info_ns["cached_tokens"]
-                            }
-                        if usage_info_ns["thoughts_tokens"] > 0:
-                            openai_response_content["usage"]["completion_tokens_details"] = {
-                                "reasoning_tokens": usage_info_ns["thoughts_tokens"]
-                            }
+                        openai_response_content["usage"] = tracker.client_usage(
+                            usage_info_ns["prompt_tokens"], usage_info_ns["completion_tokens"], usage_info_ns["total_tokens"],
+                            usage_info_ns["cached_tokens"], usage_info_ns["thoughts_tokens"], response_obj_call,
+                        )
                     _prepend_prefill(openai_response_content, prefill_text)
                     if app_state.get_setting("debug_outbound", False):
                         print(f"🔎 [Express 响应原始结构] {sampler.dump()}")

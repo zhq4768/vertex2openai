@@ -180,6 +180,10 @@ class StreamTrace:
     last_payload_wire_call: int = -1
     first_body_fields: dict[str, bytes] | None = None
     first_target: bytes | None = None
+    first_body_at: float | None = None
+    max_body_gap: float = 0.0
+    initial_prompt: int = 0
+    initial_cached: int = 0
     last_body_at: float | None = None
     last_gap_log_at: float | None = None
     last_request_resumed: bool = False
@@ -193,13 +197,16 @@ class StreamTrace:
     def log(self, message):
         print(f"🔁 [Express 续接 {self.trace_id}] +{time.monotonic() - self.started:.1f}s {message}", flush=True)
 
-    def observe_body(self):
+    def observe_body(self, *, quiet=False):
         now = time.monotonic()
         if self.last_body_at is None:
-            self.log(f"出站请求 {self.wire_calls or '未记录'} · 收到首个上游正文或工具数据")
+            self.first_body_at = now
+            if not quiet:
+                self.log(f"出站请求 {self.wire_calls or '未记录'} · 收到首个上游正文或工具数据")
         else:
             gap = now - self.last_body_at
-            if gap >= 10 and (self.last_gap_log_at is None or now - self.last_gap_log_at >= 60):
+            self.max_body_gap = max(self.max_body_gap, gap)
+            if not quiet and gap >= 10 and (self.last_gap_log_at is None or now - self.last_gap_log_at >= 60):
                 self.last_gap_log_at = now
                 self.log(f"出站请求 {self.wire_calls or '未记录'} · 上游正文或工具数据间隔 {gap:.1f}s")
         self.last_body_at = now
@@ -391,7 +398,15 @@ async def _read_stream_frame(stream, idle_left, idle_seconds):
         raise
 
 
-async def stream_express_content(models, *, model, contents, config, trace=None, text_followup=False,
+def _has_body(parts):
+    return any(
+        (p.function_call and (p.function_call.args or getattr(p.function_call, "partial_args", None)))
+        or (p.text and not p.thought) or p.inline_data or p.file_data
+        for p in parts
+    )
+
+
+async def stream_express_content(models, *, model, contents, config, trace=None, diagnostics=None, text_followup=False,
                                  retry_max=1, retry_interval=2, wait_retry=asyncio.sleep, idle_seconds=0):
     """Follow a checkpoint only while the client is still at that checkpoint."""
     native_enabled = ((config.get("max_output_tokens") or 0) > NATIVE_STREAM_BUDGET
@@ -400,11 +415,15 @@ async def stream_express_content(models, *, model, contents, config, trace=None,
     if not native_enabled and trace is None and not text_followup:
         async with aclosing(await models.generate_content_stream(model=model, **express_wire_args(contents, config))) as stream:
             async for frame in stream:
+                if diagnostics is not None and any(
+                    _has_body(getattr(c.content, "parts", None) or []) for c in frame.candidates or []
+                ):
+                    diagnostics.observe_body(quiet=True)
                 yield frame
         return
 
     can_fall_back = trace is not None
-    trace = trace if trace is not None else StreamTrace(time.monotonic())
+    trace = trace or diagnostics or StreamTrace(time.monotonic())
     trace.log("开始长输出流")
     token = config.get("continuation_token")
     used_tokens = set()
@@ -458,11 +477,7 @@ async def stream_express_content(models, *, model, contents, config, trace=None,
                         if not received_payload and (parts or candidate.continuation_token):
                             received_payload = True
                             trace.generated_hops += 1
-                        has_body = any(
-                            (p.function_call and (p.function_call.args or getattr(p.function_call, "partial_args", None)))
-                            or (p.text and not p.thought) or p.inline_data or p.file_data
-                            for p in parts
-                        )
+                        has_body = _has_body(parts)
                         frame_has_body |= has_body
                         has_thought = any(p.text and p.thought for p in parts)
                         frame_has_thought |= has_thought
@@ -487,6 +502,9 @@ async def stream_express_content(models, *, model, contents, config, trace=None,
                         idle_left = idle_seconds
                     if frame.usage_metadata is not None:
                         hop_snapshot = _merge_usage_snapshot(hop_snapshot, frame.usage_metadata)
+                        if token is None and trace.generated_hops <= 1:
+                            trace.initial_prompt = getattr(hop_snapshot, "initial_prompt_token_count", None) or hop_snapshot.prompt_token_count or 0
+                            trace.initial_cached = hop_snapshot.cached_content_token_count or 0
                         hop_usage = _combine_usage(prior_usage, hop_snapshot)
                         if hop_usage is not frame.usage_metadata:
                             frame = frame.model_copy(update={"usage_metadata": hop_usage})

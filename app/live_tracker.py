@@ -26,6 +26,7 @@ class _LiveRequest:
         "phase",
         "is_stream",
         "sandbox_active",
+        "route",
         "started_mono",
         "started_wall",
         "connect_done_mono",
@@ -57,6 +58,7 @@ class _LiveRequest:
         self.phase = "connecting"
         self.is_stream = is_stream
         self.sandbox_active = sandbox_active
+        self.route = ""
         self.started_mono = now_m
         self.started_wall = time.time()
         self.connect_done_mono: Optional[float] = None
@@ -98,6 +100,7 @@ class _LiveRequest:
             "phase": self.phase,
             "is_stream": self.is_stream,
             "sandbox_active": self.sandbox_active,
+            "route": self.route,
             "elapsed_sec": elapsed,
             "conn_sec": conn_sec,
             "think_sec": think_sec,
@@ -161,6 +164,7 @@ class LiveRequestTracker:
         project_id: Optional[str] = None,
         phase: Optional[str] = None,
         sandbox_active: Optional[bool] = None,
+        route: Optional[str] = None,
         add_chars: int = 0,
         add_thought_chars: int = 0,
         retries: Optional[int] = None,
@@ -181,6 +185,8 @@ class LiveRequestTracker:
                 item.cred_label = cred_label
             if project_id is not None:
                 item.project_id = project_id
+            if route is not None:
+                item.route = route
             if sandbox_active is not None:
                 item.sandbox_active = bool(sandbox_active)
             if retries is not None:
