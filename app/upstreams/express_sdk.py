@@ -23,7 +23,7 @@ from message_processing import (
     DEFAULT_IMAGE_PREFILL_NUDGE,
 )
 from http_options import get_http_options
-from express_resume import TAVERN_REPLY_TOOL, is_tavern_reply, is_tavern_request
+from express_resume import is_tavern_reply, is_tavern_request
 import model_capabilities as mc
 from runtime_state import app_state
 import config as app_config
@@ -234,7 +234,7 @@ class ExpressSDKUpstream(BaseUpstream):
             and is_tavern_request(request_obj)
         )
         if tavern_script:
-            sandbox_spec = SyntheticSandboxSpec(enabled=False, bypass_reason="使用酒馆助手的 response_body")
+            sandbox_spec = SyntheticSandboxSpec(enabled=False, bypass_reason="酒馆助手专用正文工具")
         elif disable_sandbox:
             sandbox_spec = SyntheticSandboxSpec(enabled=False, bypass_reason="工具解码异常自动剥壳降级")
         else:
@@ -299,8 +299,9 @@ class ExpressSDKUpstream(BaseUpstream):
         sandbox_spec.has_prefill = bool(prefill_active)
         tavern_stream = tavern_script and is_tavern_reply(gen_config_dict)
         if tavern_stream:
+            reply_name = next(d["name"] for t in gen_config_dict["tools"] for d in t.get("function_declarations", []))
             gen_config_dict["tool_config"]["function_calling_config"]["stream_function_call_arguments"] = True
-            print("🛡️ [抗截断] 酒馆助手 response_body 已启用 Express 真流式参数分片。")
+            print(f"🛡️ [抗截断] 酒馆助手 {reply_name} 已启用 Express 真流式参数分片。")
         elif sandbox_spec.enabled:
             _fake_on = bool(app_state.get_setting("fake_streaming", app_config.FAKE_STREAMING_ENABLED))
             _real_stream = bool(request_obj.stream and not _fake_on and not is_image_model)
@@ -362,7 +363,7 @@ class ExpressSDKUpstream(BaseUpstream):
             "thinking_resolved": _resolved_tk_info,
             "is_image_model": is_image_model,
             "sandbox_spec": sandbox_spec,
-            "synthetic_tool_name": (TAVERN_REPLY_TOOL if tavern_stream else
+            "synthetic_tool_name": (reply_name if tavern_stream else
                                     sandbox_spec.emit_tool_name if sandbox_spec.enabled else ""),
         }, None
 

@@ -1650,6 +1650,74 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(body, output)
         self.assertEqual(output.count('"finish_reason": "length"'), 1)
 
+    @staticmethod
+    def twin_fields():
+        return {"tools": [{"type": "function", "function": {
+            "name": "submit_story_output",
+            "description": "Emit the entire reply inside this tool. Place every part of the answer in the response field and do not write plain assistant text outside this tool call.",
+            "parameters": {"type": "object", "required": ["response"], "properties": {
+                "response": {"type": "string", "description": "Complete reply text following all requested tags and structure."},
+            }},
+        }}], "tool_choice": "auto"}
+
+    async def test_twintail_stream_and_text_fallback(self):
+        from google.genai import types
+        name = "submit_story_output"
+        first = "清晨的列车进站了。" * 16
+        last = "车门打开。"
+        def partial(text):
+            item = self.tavern_fragment(text, tool_name=name)
+            item.candidates[0].content.parts[0].function_call.partial_args[0].json_path = "$.response"
+            return item
+
+        def finish(reason):
+            return types.GenerateContentResponse(candidates=[types.Candidate(index=0, finish_reason=reason)])
+
+        for choice in ("auto", "required", {"type": "function", "function": {"name": name}}):
+            with self.subTest(choice=choice):
+                outbound = []
+                calls, output = await self.run_stream(
+                    [[partial(first), finish("MALFORMED_FUNCTION_CALL")], [partial(last), finish("STOP")]],
+                    output_limit=100000, model_settings={"synthetic_sandbox_enabled": True},
+                    outbound=outbound, expect_client_builds=1, request_fields={**self.twin_fields(), "tool_choice": choice})
+                self.assertEqual(calls, 2)
+                self.assertIn("submit_story_output 工具的 response 参数", outbound[1]["contents"][-1].parts[0].text)
+                self.assertTrue(outbound[0]["config"]["tool_config"]["function_calling_config"]["stream_function_call_arguments"])
+                chunks = [json.loads(line[6:]) for line in output.splitlines() if line.startswith("data: {")]
+                self.assertEqual("".join(c["delta"].get("content", "") or "" for chunk in chunks for c in chunk["choices"]), first + last)
+                self.assertNotIn("compose_reply", output)
+
+    def test_twintail_no_accidental_tool_capture(self):
+        from express_resume import is_tavern_request
+        from synthetic_wrapper import should_enable_sandbox
+        base = {"messages": [{"role": "user", "content": "Test"}], "model": "gemini-4-carbon"}
+        for case in ("extra", "wrong", "other", "none"):
+            fields = self.twin_fields()
+            fn = fields["tools"][0]["function"]
+            if case == "extra":
+                fn["parameters"]["properties"]["notes"] = {"type": "string"}
+            elif case == "wrong":
+                fn["description"] = "Another real tool."
+            elif case == "other":
+                fields["tools"].append({"type": "function", "function": {"name": "lookup"}})
+            else:
+                fields["tool_choice"] = "none"
+            req = OpenAIRequest(**base, **fields)
+            self.assertFalse(is_tavern_request(req))
+            self.assertFalse(should_enable_sandbox(req.model, req, {"synthetic_sandbox_enabled": True})[0])
+
+    def test_twintail_plain_contract_and_json_bypass(self):
+        from synthetic_wrapper import should_enable_sandbox
+        settings = {"synthetic_sandbox_enabled": True}
+        msg = [{"role": "system", "content": "<xml_curtain_staging_contract>"},
+               {"role": "user", "content": [{"type": "text", "text": "[Curtain Staging: 3]"}]}]
+        req = OpenAIRequest(model="gemini-4-carbon", messages=msg)
+        self.assertFalse(should_enable_sandbox(req.model, req, settings)[0])
+        req.messages.pop(0)
+        self.assertTrue(should_enable_sandbox(req.model, req, settings)[0])
+        req.response_format = {"type": "json_schema"}
+        self.assertFalse(should_enable_sandbox(req.model, req, settings)[0])
+
     async def test_compose_reply_fallback_keeps_its_original_tool(self):
         from google.genai import types
 

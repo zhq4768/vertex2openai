@@ -21,6 +21,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from google.genai import types
 import model_capabilities as mc
 
+import twintail
+
 DEFAULT_SYNTHETIC_TOOL_NAME = "compose_reply"
 DOWNSTREAM_ID_PREFIX = "chatcmpl-bad_woman"
 
@@ -197,7 +199,12 @@ def should_enable_sandbox(model_name: str, request_obj: Any, settings: Optional[
     if raw_model.lower().endswith("-search"):
         return False, "联网搜索后缀自动旁路"
 
+    if twintail.plain_staging(request_obj):
+        return False, "双马尾文本分幕自动旁路"
     for tool in (getattr(request_obj, "tools", None) or []):
+        if (isinstance(tool, dict) and isinstance(tool.get("function"), dict)
+                and tool["function"].get("name") == twintail.TOOL):
+            return False, "保留客户端 submit_story_output 工具"
         if is_builtin_search_tool(tool):
             return False, "内置搜索工具自动旁路"
 

@@ -11,6 +11,7 @@ import time
 from uuid import uuid4
 
 import httpx
+import twintail
 from google.genai import types
 from google.genai.errors import APIError
 from call_tracker import candidate_token_count
@@ -32,7 +33,8 @@ class TextContinuation:
 
     def __init__(self, budget, tool_name, segment_budget, *, transport_instruction=""):
         self.remaining = budget
-        self.transport_instruction = transport_instruction or f"通过 {tool_name} 工具的 content 参数输出接下来的正文。"
+        field = "response" if tool_name == twintail.TOOL else "content"
+        self.transport_instruction = transport_instruction or f"通过 {tool_name} 工具的 {field} 参数输出接下来的正文。"
         self.segment_budget = segment_budget
         self.segments = 0
         self.body = []
@@ -134,6 +136,10 @@ class TextContinuation:
 
 def is_tavern_request(request):
     tools = [tool for tool in (request.tools or []) if tool.get("type") == "function"]
+    if len(tools) == 1 and twintail.is_reply(tools[0].get("function")):
+        choice = request.tool_choice
+        return (len(request.tools) == 1 and not request.response_format
+                and (choice in ("auto", "required") or choice == {"type": "function", "function": {"name": twintail.TOOL}}))
     return (
         len(tools) == 1
         and tools[0].get("type") == "function"
@@ -149,7 +155,8 @@ def is_tavern_reply(config):
     if len(declarations) != 1:
         return False
     mode = (config.get("tool_config") or {}).get("function_calling_config", {}).get("mode")
-    return mode in {"ANY", "AUTO", "VALIDATED"} and _is_tavern_tool(declarations[0])
+    return mode in {"ANY", "AUTO", "VALIDATED"} and (
+        _is_tavern_tool(declarations[0]) or twintail.is_reply(declarations[0]))
 
 
 def _is_tavern_tool(tool):

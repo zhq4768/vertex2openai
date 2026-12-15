@@ -18,7 +18,6 @@ from models import OpenAIRequest
 from express_resume import (
     NATIVE_STREAM_BUDGET,
     TAVERN_MAX_EXTRA_SEGMENTS,
-    TAVERN_REPLY_TOOL,
     ExpressStreamIdleTimeout,
     StreamTrace,
     TextContinuation,
@@ -1993,7 +1992,7 @@ async def execute_unified_completion(
                                     sandbox_spec.enabled and not sandbox_spec.real_tool_names
                                     and len(declarations) == 1 and declarations[0].get("name") == synth_tool_name
                                 )
-                                tavern_text_only = synth_tool_name == TAVERN_REPLY_TOOL and is_tavern_reply(gen_config_dict)
+                                tavern_text_only = bool(synth_tool_name) and not sandbox_spec.enabled and is_tavern_reply(gen_config_dict)
                                 has_mixed_tools = (gen_config_dict.get("tool_config") or {}).get(
                                     "include_server_side_tool_invocations", False)
                                 if (
