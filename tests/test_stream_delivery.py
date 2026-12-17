@@ -547,6 +547,105 @@ class BufferTests(unittest.IsolatedAsyncioTestCase):
         await pump_stream(buf, frames(event({"tool_calls": [{"index": 0, "function": {"name": "foo"}}]}), DONE_FRAME))
         self.assertEqual(buf.status, "done")
 
+    async def test_response_body_recovery_preserves_wire_replay_and_archive_cursor(self):
+        import tempfile
+        import reply_archive
+
+        text = '正文\n"第二行" 🌙'
+        call = {"id": "call-1", "type": "function", "function": {
+            "name": "response_body", "arguments": json.dumps({"content": text})}}
+        message = {"content": None, "tool_calls": [call], "reasoning_content": "not visible"}
+        payload = {"choices": [{"index": 0, "message": message, "finish_reason": "tool_calls"}]}
+        original = json.dumps(payload)
+        stream = ResumableBuffer("stream")
+        fake = ResumableBuffer("fake")
+        unary = ResumableBuffer("unary", kind="json")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            reply_archive, "ARCHIVE_PATH", Path(tmp) / "replies.db"
+        ), patch("resumable._setting", return_value=7):
+            frame = event({**message, "tool_calls": [dict(call, index=0)]})
+            await pump_stream(stream, frames(frame, DONE_FRAME))
+            await pump_stream(fake, api_helpers._chunk_openai_response_dict_for_sse(payload))
+            await unary.finish(payload=payload)
+            self.assertEqual(stream.events, ["id: 0\n" + frame, "id: 1\n" + DONE_FRAME])
+            self.assertEqual(json.dumps(unary.payload), original)
+            for buf in (stream, fake, unary):
+                with self.subTest(kind=buf.id):
+                    page = buf.visible_reply_page(0, 500)
+                    self.assertEqual((page["text"], buf.content_chars), (text, len(text)))
+                    self.assertTrue(page["done"])
+                    self.assertEqual(buf.visible_reply_page(page["next"], 500)["text"], "")
+                    saved = reply_archive.read_reply(buf.id, buf.created_at, 0)
+                    self.assertEqual((saved["text"], saved["next"], saved["created_at"]),
+                                     (text, page["next"], buf.created_at))
+                    self.assertEqual(reply_archive.read_reply(buf.id, buf.created_at, page["next"])["text"], "")
+                    # 即使刚好读到最后一个原始事件，取回游标也不能跳过正文。
+                    if buf.events:
+                        boundary = buf.visible_reply_page(0, buf.next_seq)
+                        self.assertEqual((boundary["text"], boundary["done"]), ("", False))
+                        self.assertEqual(buf.visible_reply_page(boundary["next"], 1)["text"], text)
+                        self.assertEqual(reply_archive.read_reply(buf.id, buf.created_at, boundary["next"])["text"], text)
+
+    async def test_full_response_body_with_unicode_line_separators_and_archive_disabled(self):
+        text = "甲\u2028乙\u2029丙" * 10000
+        call = {"index": 0, "function": {"name": "response_body",
+                "arguments": json.dumps({"content": text}, ensure_ascii=False)}}
+        payload = {"choices": [{"delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]}
+        frame = "data: " + json.dumps(payload, ensure_ascii=False) + "\r\n\r\n"
+        buf = ResumableBuffer("memory-only")
+        with patch("resumable._setting", return_value=0), patch("reply_archive.save_reply") as save:
+            await pump_stream(buf, frames(frame, DONE_FRAME))
+            self.assertEqual(buf.visible_reply_page(0, 500)["text"], text)
+            save.assert_not_called()
+
+    async def test_follow_response_body_after_consuming_every_tool_frame(self):
+        buf = ResumableBuffer("following")
+        before = []
+
+        async def upstream():
+            yield event({"tool_calls": [{"index": 0, "id": "call-1", "type": "function", "function": {
+                "name": "response_body", "arguments": '{"content":"first'}}]})
+            yield event({"tool_calls": [{"index": 0, "function": {"arguments": ' second"}'}}]})
+            before.append(buf.visible_reply_page(0, 500))
+            yield DONE_FRAME
+
+        with patch("resumable._setting", return_value=0):
+            await pump_stream(buf, upstream())
+        self.assertFalse(before[0]["done"])
+        after = buf.visible_reply_page(before[0]["next"], 500)
+        self.assertTrue(after["done"])
+        self.assertEqual(before[0]["text"] + after["text"], "first second")
+        self.assertEqual(buf.visible_reply_page(after["next"], 500)["text"], "")
+
+    async def test_reply_recovery_never_archives_unrelated_or_ambiguous_tool_arguments(self):
+        def tool(args, name="response_body", index=0):
+            return {"index": index, "type": "function", "function": {"name": name, "arguments": args}}
+
+        args = '{"content":"private"}'
+        with patch("resumable._setting", return_value=7), patch("reply_archive.save_reply") as save:
+            for calls in ([tool(args, "search")], [tool('{"content":"private","other":1}')],
+                          [tool(args[:-1])], [tool('{"content":42}')],
+                          [tool(args), tool(args, index=1)]):
+                with self.subTest(calls=calls):
+                    buf = ResumableBuffer("other")
+                    await pump_stream(buf, frames(event({"tool_calls": calls}), DONE_FRAME))
+                    self.assertEqual(buf.visible_reply_page(0, 500)["text"], "")
+                    self.assertEqual(buf.content_chars, 0)
+            incomplete = ResumableBuffer("interrupted")
+            await pump_stream(incomplete, frames(event({"tool_calls": [tool(args)]})))
+            self.assertEqual(incomplete.status, "error")
+            self.assertEqual(incomplete.visible_reply_page(0, 500)["text"], "")
+            changed = ResumableBuffer("changed-id")
+            await pump_stream(changed, frames(event({"tool_calls": [dict(tool(""), id="a")]}),
+                                              event({"tool_calls": [dict(tool(args), id="b")]}), DONE_FRAME))
+            self.assertEqual(changed.visible_reply_page(0, 500)["text"], "")
+            save.assert_not_called()
+            mixed = ResumableBuffer("mixed")
+            await pump_stream(mixed, frames(event({"tool_calls": [tool(args)]}),
+                                            event({"content": "visible"}), DONE_FRAME))
+            self.assertEqual(mixed.visible_reply_page(0, 500)["text"], "visible")
+            self.assertEqual("".join(save.call_args.args[-1]), "visible")
+
     async def test_success_metrics_and_heartbeats_do_not_consume_sequences(self):
         buf = ResumableBuffer("success")
         await pump_stream(buf, frames(": upstream heartbeat\n\n", event({"content": "hello"}), DONE_FRAME))

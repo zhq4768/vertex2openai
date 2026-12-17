@@ -1237,7 +1237,7 @@
                       <div><span class="help-code" translate="no">resumable_enabled / resumable_ttl_seconds / resumable_max_streams</span></div>
                     </div>
                     <div class="setting-row sub-indent">
-                      <label for="reply_archive_days">正文自动存档（天，0 关闭）</label>
+                      <label for="reply_archive_days" title="含全防模式下从 response_body.content 取回的正文">正文自动存档（天，0 关闭）</label>
                       <input id="reply_archive_days" data-generation-timing type="number" required min="0" max="30" step="1" class="field-input inp-sm num" oninput="onParamChange()" />
                     </div>
                     <div class="setting-row sub-indent">
@@ -1463,6 +1463,6 @@
   <div class="toast-host" id="toastHost" role="status" aria-live="polite" aria-atomic="false"></div>
 
   <script src="/static/theme-fx.js?v=20261203"></script>
-  <script src="/static/app.js?v=1.3.0"></script>
+  <script src="/static/app.js?v=1.4.1"></script>
 </body>
 </html>

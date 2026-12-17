@@ -6,7 +6,7 @@ import secrets
 import json
 import sqlite3
 import time
-from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Dict, Iterable, List, Optional, Tuple
 
 import config as app_config
 import reply_archive
@@ -56,8 +56,9 @@ def compute_stream_id(headers: Any, api_key: str, fingerprint: str) -> Tuple[str
 
 
 def _sse_data(frame: str) -> str:
-    return "\n".join(line[5:].lstrip(" ") for line in frame.splitlines()
-                     if line.startswith("data:"))
+    # splitlines() 还会切开 JSON 字符串中的 U+2028 等合法正文字符。
+    lines = frame.replace("\r", "\n").split("\n")
+    return "\n".join(line[5:].lstrip(" ") for line in lines if line.startswith("data:"))
 
 
 def _sse_payload(data: str) -> dict:
@@ -74,6 +75,52 @@ def _visible_text(payload: dict, field: str) -> str:
             content = (choice.get(field) or {}).get("content")
             return content if isinstance(content, str) else ""
     return ""
+
+
+def _response_body_text(payloads: Iterable[dict], field: str) -> str:
+    """只从首个候选的单次 response_body 调用提取正文，忽略思考和签名。"""
+    parts = []
+    call_id = None
+    named = False
+    for payload in payloads:
+        for choice in payload.get("choices") or []:
+            if choice.get("index", 0) != 0:
+                continue
+            calls = (choice.get(field) or {}).get("tool_calls")
+            if not calls:
+                continue
+            if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
+                return ""
+            call = calls[0]
+            if call.get("index", 0) != 0 or call.get("type", "function") != "function":
+                return ""
+            if call.get("id"):
+                if call_id and call_id != call["id"]:
+                    return ""
+                call_id = call["id"]
+            fn = call.get("function")
+            if not isinstance(fn, dict):
+                return ""
+            if fn.get("name"):
+                if fn["name"] != "response_body":
+                    return ""
+                named = True
+            # 假流首帧只有函数名，后续帧按相同 index 补齐参数。
+            fragment = fn.get("arguments", "")
+            if not named or not isinstance(fragment, str):
+                return ""
+            parts.append(fragment)
+    if not parts:
+        return ""
+    try:
+        args = json.loads("".join(parts))
+        if not isinstance(args, dict) or set(args) != {"content"} or not isinstance(args["content"], str):
+            return ""
+        text = args["content"]
+        text.encode("utf-8")  # 拒绝不完整的 Unicode 转义，避免影响接口和存档。
+        return text
+    except (ValueError, RecursionError):
+        return ""
 
 
 def _stream_error(payload: dict) -> Optional[str]:
@@ -141,6 +188,7 @@ class ResumableBuffer:
         self.has_model_output = False
         self.saw_midstream_error = False
         self.content_chars = 0
+        self._reply_tool_text = ""
         self.reasoning_chars = 0
         self.tool_call_chunks = 0
         self.finish_reasons: set[str] = set()
@@ -186,6 +234,13 @@ class ResumableBuffer:
                     pass
             if status_code is not None:
                 self.status_code = status_code
+            if status == "done" and not self.content_chars:
+                if self.kind == "json" and isinstance(self.payload, dict):
+                    self._reply_tool_text = _response_body_text([self.payload], "message")
+                elif self.tool_call_chunks:
+                    payloads = (_sse_payload(_sse_data(frame)) for frame in self.events)
+                    self._reply_tool_text = _response_body_text(payloads, "delta")
+                self.content_chars = len(self._reply_tool_text)
             days = _setting("reply_archive_days")
             if status in {"done", "error"} and self.content_chars and days:
                 try:
@@ -208,7 +263,10 @@ class ResumableBuffer:
         return self.events[start:start + max(1, limit)]
 
     def _archive_reply(self, status: str, days: int) -> None:
-        if self.kind == "json":
+        if self._reply_tool_text:
+            # 取回专用的最后一段。保留已读帧的位置，切换到存档后也能从原游标继续。
+            chunks = [""] * self.next_seq + [self._reply_tool_text]
+        elif self.kind == "json":
             chunks = [_visible_text(self.payload, "message")]
         else:
             chunks = [self._frame_text(frame) for frame in self.events]
@@ -220,7 +278,11 @@ class ResumableBuffer:
         return "" if _stream_error(payload) else _visible_text(payload, "delta")
 
     def visible_reply_page(self, start: int, limit: int) -> dict:
-        if self.kind == "json":
+        if self._reply_tool_text:
+            # 跟随读取时客户端可能已读完所有帧。只给取回接口追加正文，不改原始回放。
+            end = max(start, min(start + max(1, limit), self.next_seq + 1))
+            text = self._reply_tool_text if start <= self.next_seq < end else ""
+        elif self.kind == "json":
             text = _visible_text(self.payload, "message") if start == 0 and self.content_chars else ""
             end = max(start, int(self.done))
         else:
@@ -230,7 +292,7 @@ class ResumableBuffer:
         return {
             "text": text,
             "next": end,
-            "done": self.done and end >= self.next_seq,
+            "done": self.done and end >= self.next_seq + bool(self._reply_tool_text),
             "status": self.status,
             "created_at": self.created_at,
         }

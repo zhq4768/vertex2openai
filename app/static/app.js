@@ -1309,6 +1309,13 @@
           replyText.value += page.text;
           $("replyRecoveryCopy").disabled = $("replyRecoveryDownload").disabled = false;
         }
+        if (!replyText.value && page.status !== "error") {
+          replyStatus.textContent = page.done
+            ? "这条回复没有可取回的正文。其他工具的参数不会保存为正文。"
+            : "正在等待正文。全防模式可能在生成结束后一次返回。";
+          if (page.done) return;
+          continue;
+        }
         const state = page.done ? (page.status === "error" ? "生成已中断" : "读取完成") : "正在跟随生成";
         replyStatus.textContent = `${state} · 已取回 ${fmtNum(replyText.value.length)} 字符`;
         if (page.done) return;
