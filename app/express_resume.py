@@ -24,6 +24,12 @@ except ImportError:
 
 
 TAVERN_REPLY_TOOL = "response_body"
+# The full-guard helper embeds the conversation after a fixed prefix.
+# Accept only known content contracts, never a function by name alone.
+_TAVERN_CONTENT_DESCRIPTIONS = (
+    "保证回复内容是正常的，带需要标签格式的可读文本哦",
+    "把完整回复全部放进这个 content 字段里（含所有标签格式的可读文本）。不要新增 content 以外的任何字段。",
+)
 NATIVE_STREAM_BUDGET = 65_536
 TAVERN_MAX_EXTRA_SEGMENTS = 4
 
@@ -173,7 +179,7 @@ def _is_tavern_tool(tool):
             description == "图灵，给我把所有输出都吐到这里"
             or (
                 description.startswith("以下是创作的详细内容说明：")
-                and content.get("description") == "保证回复内容是正常的，带需要标签格式的可读文本哦"
+                and content.get("description") in _TAVERN_CONTENT_DESCRIPTIONS
             )
         )
     )
@@ -200,6 +206,35 @@ class StreamTrace:
     text_recovery_delay: float | None = None
     started_hops: int = 0
     generated_hops: int = 0
+    expected_reply_tool: str = ""
+    reply_tool: str = ""
+    reply_tool_args: str = ""
+
+    def observe_reply_tool(self, parts):
+        """Only upstream function-call parts count. Never log arguments or arbitrary names."""
+        name = self.expected_reply_tool
+        if name not in (TAVERN_REPLY_TOOL, twintail.TOOL, "compose_reply"):
+            return
+        if self.reply_tool_args in ("参数分片", "完整参数"):
+            return
+        for part in parts:
+            call = getattr(part, "function_call", None)
+            if getattr(call, "name", None) != name:
+                continue
+            if getattr(call, "partial_args", None):
+                kind = "参数分片"
+            elif getattr(call, "args", None) and not getattr(call, "will_continue", False):
+                kind = "完整参数"
+            else:
+                kind = "调用起始帧"
+            if not self.reply_tool:
+                self.log(f"收到工具调用 {name}（{kind}）")
+            elif kind != self.reply_tool_args:
+                self.log(f"{name} 已收到{kind}")
+            self.reply_tool = name
+            self.reply_tool_args = kind
+            if kind != "调用起始帧":
+                return
 
     def log(self, message):
         print(f"🔁 [Express 续接 {self.trace_id}] +{time.monotonic() - self.started:.1f}s {message}", flush=True)
@@ -422,10 +457,14 @@ async def stream_express_content(models, *, model, contents, config, trace=None,
     if not native_enabled and trace is None and not text_followup:
         async with aclosing(await models.generate_content_stream(model=model, **express_wire_args(contents, config))) as stream:
             async for frame in stream:
-                if diagnostics is not None and any(
-                    _has_body(getattr(c.content, "parts", None) or []) for c in frame.candidates or []
-                ):
-                    diagnostics.observe_body(quiet=True)
+                if diagnostics is not None:
+                    has_body = False
+                    for candidate in frame.candidates or []:
+                        parts = getattr(candidate.content, "parts", None) or []
+                        diagnostics.observe_reply_tool(parts)
+                        has_body |= _has_body(parts)
+                    if has_body:
+                        diagnostics.observe_body(quiet=True)
                 yield frame
         return
 
@@ -481,6 +520,7 @@ async def stream_express_content(models, *, model, contents, config, trace=None,
                     prior_checkpoint = checkpoint
                     for candidate in frame.candidates or []:
                         parts = getattr(candidate.content, "parts", None) or []
+                        trace.observe_reply_tool(parts)
                         if not received_payload and (parts or candidate.continuation_token):
                             received_payload = True
                             trace.generated_hops += 1

@@ -1349,6 +1349,144 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
         return {"tools": [tool], "tool_choice": "required"}
 
     @staticmethod
+    def full_guard_fields():
+        fields = SDKTests.tavern_fields()
+        schema = fields["tools"][0]["function"]["parameters"]
+        schema["additionalProperties"] = False
+        schema["properties"]["content"]["description"] = (
+            "把完整回复全部放进这个 content 字段里（含所有标签格式的可读文本）。不要新增 content 以外的任何字段。"
+        )
+        return {"model": "gemini-4-carbon", **fields}
+
+    async def test_full_guard_carbon_stream_logs_only_first_tool_and_delivers_text(self):
+        import io
+        from contextlib import redirect_stdout
+        from google.genai import types
+        from logger import CallRecorder
+
+        for choice, limit in (("required", 100000), ("auto", 8192)):
+            with self.subTest(choice=choice):
+                log, outbound, recorder = io.StringIO(), [], CallRecorder()
+                thought = types.GenerateContentResponse(candidates=[types.Candidate(
+                    index=0, content=types.Content(role="model", parts=[types.Part(text="thinking", thought=True)]),
+                )])
+                stop = types.GenerateContentResponse(candidates=[types.Candidate(index=0, finish_reason="STOP")])
+                with redirect_stdout(log):
+                    calls, output = await self.run_stream(
+                        [[thought, self.tavern_fragment("First private sentence. "),
+                          self.tavern_fragment("Second private sentence."), stop]],
+                        output_limit=limit, record_sink=recorder, outbound=outbound,
+                        request_fields={**self.full_guard_fields(), "tool_choice": choice},
+                    )
+                self.assertEqual(calls, 1)
+                fc = outbound[0]["config"]["tool_config"]["function_calling_config"]
+                self.assertTrue(fc.get("stream_function_call_arguments"))
+                chunks = [json.loads(line[6:]) for line in output.splitlines() if line.startswith("data: {")]
+                deltas = [c["delta"] for chunk in chunks for c in chunk["choices"]]
+                self.assertEqual("".join(d.get("content") or "" for d in deltas),
+                                 "First private sentence. Second private sentence.")
+                self.assertFalse(any(d.get("tool_calls") for d in deltas))
+                record = recorder.get_payload()["records"][0]
+                self.assertIn("response_body", record["route"])
+                self.assertTrue(record["sandbox"])
+                self.assertFalse(record["tool_calls"])
+                self.assertEqual(record["reply_tool"], "response_body")
+                self.assertEqual(record["reply_tool_args"], "参数分片")
+                self.assertTrue(output.rstrip().endswith("data: [DONE]"))
+                logs = log.getvalue()
+                self.assertIn("response_body 已启用 Express 真流式参数分片", logs)
+                self.assertEqual(logs.count("收到工具调用 response_body"), 1)
+                self.assertIn("参数分片", logs.split("收到工具调用 response_body")[1].splitlines()[0])
+                self.assertNotIn("private sentence", logs)
+
+    async def test_full_guard_text_does_not_claim_tool_received(self):
+        import io
+        from contextlib import redirect_stdout
+
+        log = io.StringIO()
+        with redirect_stdout(log):
+            _, output = await self.run_stream(
+                [[self.sdk_chunk("Plain answer", "STOP")]], request_fields=self.full_guard_fields(),
+            )
+        self.assertIn("Plain answer", output)
+        self.assertIn("已启用 Express 真流式参数分片", log.getvalue())
+        self.assertNotIn("收到工具调用", log.getvalue())
+
+    async def test_full_guard_one_shot_does_not_claim_partial_arguments(self):
+        import io
+        from contextlib import redirect_stdout
+        from google.genai import types
+
+        part = types.Part(function_call=types.FunctionCall(name="response_body", args={"content": "Complete reply"}))
+        frame = types.GenerateContentResponse(candidates=[types.Candidate(
+            index=0, content=types.Content(role="model", parts=[part]), finish_reason="STOP",
+        )])
+        log = io.StringIO()
+        with redirect_stdout(log):
+            _, output = await self.run_stream([[frame]], request_fields=self.full_guard_fields())
+        self.assertIn("Complete reply", output)
+        self.assertIn("收到工具调用 response_body（完整参数）", log.getvalue())
+
+    def test_full_guard_only_reports_expected_tool_and_upgrades_name_only_frame(self):
+        import io
+        from contextlib import redirect_stdout
+        from express_resume import StreamTrace
+        from google.genai import types
+
+        parts = self.tavern_fragment("hidden").candidates[0].content.parts
+        opener = types.Part(function_call=types.FunctionCall(name="response_body", will_continue=True))
+        log = io.StringIO()
+        with redirect_stdout(log):
+            for expected in ("", "compose_reply", "not_a_reply_tool"):
+                trace = StreamTrace(0, expected_reply_tool=expected)
+                trace.observe_reply_tool(parts)
+                self.assertFalse(trace.reply_tool)
+            self.assertEqual(log.getvalue(), "")
+            trace = StreamTrace(0, expected_reply_tool="response_body")
+            trace.observe_reply_tool([opener, opener])
+            self.assertEqual(trace.reply_tool_args, "调用起始帧")
+            trace.observe_reply_tool(parts)
+            trace.observe_reply_tool(parts)
+            self.assertEqual(trace.reply_tool_args, "参数分片")
+        self.assertEqual(log.getvalue().count("收到工具调用 response_body"), 1)
+        self.assertEqual(log.getvalue().count("已收到参数分片"), 1)
+        self.assertNotIn("hidden", log.getvalue())
+
+    def test_full_guard_rejects_unrelated_tools_and_unexpected_shapes(self):
+        from express_resume import is_tavern_request, is_tavern_reply
+        base = {"messages": [{"role": "user", "content": "Test"}]}
+        for case in ("old", "current", "other_tool", "mixed", "extra", "wrong_field",
+                     "wrong_type", "optional", "wrong_description", "wrong_prefix", "none"):
+            with self.subTest(case=case):
+                fields = self.tavern_fields() if case == "old" else self.full_guard_fields()
+                fields["model"] = "gemini-4-carbon"
+                fn = fields["tools"][0]["function"]
+                schema = fn["parameters"]
+                prop = schema["properties"]["content"]
+                if case == "other_tool":
+                    fn["name"] = "search"
+                elif case == "mixed":
+                    fields["tools"].append({"type": "function", "function": {"name": "lookup"}})
+                elif case == "extra":
+                    schema["properties"]["notes"] = {"type": "string"}
+                elif case == "wrong_field":
+                    schema["properties"] = {"text": prop}
+                elif case == "wrong_type":
+                    prop["type"] = "number"
+                elif case == "optional":
+                    schema["required"] = []
+                elif case == "wrong_description":
+                    prop["description"] += "Unrelated schema."
+                elif case == "wrong_prefix":
+                    fn["description"] = "Ordinary tool"
+                elif case == "none":
+                    fields["tool_choice"] = "none"
+                req = OpenAIRequest(**base, **fields)
+                expected = case in ("old", "current")
+                self.assertEqual(is_tavern_request(req), expected)
+                self.assertEqual(is_tavern_reply(api_helpers.create_generation_config(req)), expected)
+
+    @staticmethod
     def tavern_fragment(value, checkpoint=None, tool_name="response_body"):
         from google.genai import types
         return types.GenerateContentResponse(candidates=[types.Candidate(

@@ -2046,7 +2046,7 @@ async def execute_unified_completion(
                                             tracker.note_output_budget(active_stream_cfg.get("max_output_tokens"))
                                             tracker.saw_continuation_token = False
                                         tracker.raw_finish_reason = ""
-                                        diagnostics = StreamTrace(stream_attempt_t0)
+                                        diagnostics = StreamTrace(stream_attempt_t0, expected_reply_tool=synth_tool_name)
                                         native_trace = diagnostics if text_continuation else None
                                         stream_gen_obj = stream_express_content(
                                             current_client.aio.models,

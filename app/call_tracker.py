@@ -402,6 +402,8 @@ class CallTraceTracker:
 
     def _reset_delivery(self):
         self.route = ""
+        self.reply_tool = ""
+        self.reply_tool_args = ""
         self.initial_prompt = self.initial_cached = 0
         self.first_body_sec = self.last_body_at = None
         self.max_body_gap = 0.0
@@ -413,6 +415,9 @@ class CallTraceTracker:
         live_tracker.update(self.req_id, route=self.route, sandbox_active=bool(tool))
 
     def note_stream_trace(self, trace):
+        if trace.reply_tool and (not self.reply_tool or self.reply_tool_args == "调用起始帧"):
+            self.reply_tool = trace.reply_tool
+            self.reply_tool_args = trace.reply_tool_args
         if not self.hops:
             self.initial_prompt, self.initial_cached = trace.initial_prompt, trace.initial_cached
         self.hops += max(1, trace.generated_hops)
@@ -443,6 +448,8 @@ class CallTraceTracker:
     def output_diagnostics(self) -> dict:
         return {
             "route": self.route,
+            "reply_tool": self.reply_tool,
+            "reply_tool_args": self.reply_tool_args,
             "initial_prompt_tokens": self.initial_prompt or None,
             "first_upstream_body_sec": self.first_body_sec,
             "max_body_gap_sec": round(self.max_body_gap, 2),

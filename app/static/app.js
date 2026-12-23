@@ -2992,6 +2992,11 @@
       if (r.prefill) tags.push("预填充");
       if (r.search) tags.push("联网");
       if (r.tool_calls) tags.push("工具");
+      // This is an upstream receipt, independent of tool_calls passed on to the client.
+      if (["response_body", "submit_story_output", "compose_reply"].includes(r.reply_tool)) {
+        tags.push("已收到正文工具 · " + r.reply_tool);
+        if (["参数分片", "完整参数", "调用起始帧"].includes(r.reply_tool_args)) tags.push(r.reply_tool_args);
+      }
       const tagsHtml = tags.length ? `<span class="record-tags">${tags.map((t) => `<span class="mini-tag">${t}</span>`).join("")}</span>` : "";
 
       const totalT = Math.max(0.01, Number(r.total_time || r.gen_time || 0.01));
