@@ -349,7 +349,7 @@ def _build_thinking_config(model_name: str, request: OpenAIRequest,
     settings = app_state.get_effective_settings(model_name)
     probe_name = getattr(request, "model", None) or model_name
     t = mc.resolve_thinking(probe_name, request, settings, prefill_active=prefill_active)
-    if t.get("mode") == "level":
+    if t.get("mode") in ("level", "toggle"):
         cfg: dict = {"includeThoughts": t.get("include_thoughts", True)}
         if t.get("level"):
             cfg["thinkingLevel"] = t["level"].upper()
@@ -1070,7 +1070,7 @@ def _build_batch_graphql_body(
     )
     tools_disabled = isinstance(request.tool_choice, str) and request.tool_choice.lower() == "none"
     _wants_search = (force_search or declared_search or forced_search
-                     or (hasattr(request, 'model') and request.model.endswith("-search")))
+                     or (hasattr(request, 'model') and mc.has_search_suffix(request.model)))
 
     selected_declarations = []
     use_google_search = False
@@ -2057,7 +2057,7 @@ class CookieProxyUpstream(BaseUpstream):
                 f" | 模式={_ck_mode_lbl}（Cookie私有协议无参数分片）"
             )
         _wants_search_flag = bool(
-            (force_builtin_search or _forced_search or model_display.lower().endswith("-search"))
+            (force_builtin_search or _forced_search or mc.has_search_suffix(model_display))
             and _profile.get("supports_search")
         )
         if telemetry is not None:

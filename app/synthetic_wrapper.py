@@ -196,7 +196,7 @@ def should_enable_sandbox(model_name: str, request_obj: Any, settings: Optional[
     if profile.get("is_image"):
         return False, "生图模型自动旁路"
 
-    if raw_model.lower().endswith("-search"):
+    if mc.has_search_suffix(raw_model):
         return False, "联网搜索后缀自动旁路"
 
     if twintail.plain_staging(request_obj):

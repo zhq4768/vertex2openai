@@ -258,7 +258,7 @@ class CallTraceTracker:
 
         self.sandbox = bool(eff_settings.get("synthetic_sandbox_enabled", False) and not self.is_image)
         self.prefill = rough_prefill
-        self.search = bool(raw_model.lower().endswith("-search"))
+        self.search = mc.has_search_suffix(raw_model)
         self.tool_calls = False
 
         if self.is_image:
