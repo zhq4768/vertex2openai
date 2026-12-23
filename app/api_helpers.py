@@ -2555,6 +2555,7 @@ async def execute_unified_completion(
                                             out_tk=final_out_tk,
                                             out_chars=_stream_chars,
                                         )
+                                        diagnostics.log_tavern_result(active_stream_cfg, tracker.reply_tool_args)
                                         if tool_indexer.has_synthetic_halted(0):
                                             _h_fin = tool_indexer.synthetic_halt_reason(0) or "闭合溢出"
                                             print(f"⚠️ [Express] {request_obj.model} | 抗截断保护提前收口（{_h_fin}）| 耗时 {elapsed:.1f}s")

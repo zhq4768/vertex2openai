@@ -1411,6 +1411,7 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Plain answer", output)
         self.assertIn("已启用 Express 真流式参数分片", log.getvalue())
         self.assertNotIn("收到工具调用", log.getvalue())
+        self.assertIn("分片请求已启用 | 未检测到正文工具调用", log.getvalue())
 
     async def test_full_guard_one_shot_does_not_claim_partial_arguments(self):
         import io
@@ -1426,6 +1427,7 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
             _, output = await self.run_stream([[frame]], request_fields=self.full_guard_fields())
         self.assertIn("Complete reply", output)
         self.assertIn("收到工具调用 response_body（完整参数）", log.getvalue())
+        self.assertIn("分片请求已启用 | 已收到完整参数", log.getvalue())
 
     def test_full_guard_only_reports_expected_tool_and_upgrades_name_only_frame(self):
         import io
@@ -1451,6 +1453,66 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(log.getvalue().count("收到工具调用 response_body"), 1)
         self.assertEqual(log.getvalue().count("已收到参数分片"), 1)
         self.assertNotIn("hidden", log.getvalue())
+
+    async def test_full_guard_unnamed_arguments_update_the_receipt_and_log_summary(self):
+        import io
+        from contextlib import redirect_stdout
+        from google.genai import types
+        from logger import CallRecorder
+
+        opener = types.GenerateContentResponse(candidates=[types.Candidate(
+            index=0, content=types.Content(role="model", parts=[types.Part(
+                function_call=types.FunctionCall(name="response_body", will_continue=True),
+            )]),
+        )])
+        for limit in (8192, 500000):
+            with self.subTest(output_limit=limit):
+                recorder, log = CallRecorder(), io.StringIO()
+                fragment = self.tavern_fragment("Only in the response")
+                fragment.candidates[0].content.parts[0].function_call.name = None
+                with redirect_stdout(log):
+                    _, output = await self.run_stream(
+                        [[opener, fragment, self.sdk_chunk("", "STOP")]],
+                        output_limit=limit, record_sink=recorder, request_fields=self.full_guard_fields(),
+                    )
+                self.assertIn("Only in the response", output)
+                self.assertEqual(recorder.get_payload()["records"][0]["reply_tool_args"], "参数分片")
+                self.assertIn("[抗截断结果] response_body | 分片请求已启用 | 已收到参数分片", log.getvalue())
+                self.assertEqual(log.getvalue().count("[抗截断结果]"), 1)
+                self.assertNotIn("Only in the response", log.getvalue())
+
+    def test_full_guard_summary_uses_final_config_and_never_echoes_untrusted_values(self):
+        import io
+        from contextlib import redirect_stdout
+        from express_resume import StreamTrace
+
+        log = io.StringIO()
+        with redirect_stdout(log):
+            StreamTrace(0, expected_reply_tool="not_a_reply_tool").log_tavern_result({}, "private")
+            self.assertEqual(log.getvalue(), "")
+            StreamTrace(0, expected_reply_tool="response_body").log_tavern_result({}, "完整参数")
+        self.assertIn("分片请求未启用 | 已收到完整参数", log.getvalue())
+        self.assertNotIn("private", log.getvalue())
+
+    def test_full_guard_unnamed_frames_need_a_matching_open_call(self):
+        from express_resume import StreamTrace
+        from google.genai import types
+        def frame(name, call_id=None, more=True, args=None):
+            return [types.Part(function_call=types.FunctionCall(
+                name=name, id=call_id, will_continue=more, args=args,
+            ))]
+
+        for case in ("no_opener", "closed", "other_candidate", "other_id", "other_tool", "same_id"):
+            with self.subTest(case=case):
+                trace = StreamTrace(0, expected_reply_tool="response_body")
+                if case != "no_opener":
+                    trace.observe_reply_tool(frame("response_body", "a", more=case != "closed"))
+                if case == "other_tool":
+                    trace.observe_reply_tool(frame("lookup"))
+                trace.observe_reply_tool(frame(None, "b" if case == "other_id" else "a", False, {"content":"ok"}),
+                                         1 if case == "other_candidate" else 0)
+                expected = {"no_opener": "", "same_id": "完整参数"}.get(case, "调用起始帧")
+                self.assertEqual(trace.reply_tool_args, expected)
 
     def test_full_guard_rejects_unrelated_tools_and_unexpected_shapes(self):
         from express_resume import is_tavern_request, is_tavern_reply

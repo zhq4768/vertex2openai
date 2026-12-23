@@ -210,7 +210,11 @@ class StreamTrace:
     reply_tool: str = ""
     reply_tool_args: str = ""
 
-    def observe_reply_tool(self, parts):
+    # Argument deltas may omit the tool name. Only follow a still-open call
+    # on the same candidate, and never log or persist upstream call IDs.
+    _open_reply_calls: dict[int, str] = field(default_factory=dict, repr=False)
+
+    def observe_reply_tool(self, parts, candidate_index=0):
         """Only upstream function-call parts count. Never log arguments or arbitrary names."""
         name = self.expected_reply_tool
         if name not in (TAVERN_REPLY_TOOL, twintail.TOOL, "compose_reply"):
@@ -219,8 +223,18 @@ class StreamTrace:
             return
         for part in parts:
             call = getattr(part, "function_call", None)
-            if getattr(call, "name", None) != name:
+            if call is None:
                 continue
+            call_name = getattr(call, "name", None)
+            call_id = getattr(call, "id", None) or ""
+            pending_id = self._open_reply_calls.pop(candidate_index, None)
+            if call_name:
+                if call_name != name:
+                    continue
+            elif pending_id is None or (pending_id and call_id and pending_id != call_id):
+                continue
+            if getattr(call, "will_continue", False):
+                self._open_reply_calls[candidate_index] = call_id or ("" if call_name else pending_id)
             if getattr(call, "partial_args", None):
                 kind = "参数分片"
             elif getattr(call, "args", None) and not getattr(call, "will_continue", False):
@@ -235,6 +249,18 @@ class StreamTrace:
             self.reply_tool_args = kind
             if kind != "调用起始帧":
                 return
+
+    def log_tavern_result(self, config, receipt):
+        if self.expected_reply_tool != TAVERN_REPLY_TOOL:
+            return
+        calling = (config.get("tool_config") or {}).get("function_calling_config") or {}
+        enabled = "已启用" if calling.get("stream_function_call_arguments") else "未启用"
+        state = {
+            "参数分片": "已收到参数分片",
+            "完整参数": "已收到完整参数",
+            "调用起始帧": "已收到工具名，参数形式未确认",
+        }.get(receipt, "未检测到正文工具调用")
+        print(f"🛡️ [抗截断结果] {TAVERN_REPLY_TOOL} | 分片请求{enabled} | {state}", flush=True)
 
     def log(self, message):
         print(f"🔁 [Express 续接 {self.trace_id}] +{time.monotonic() - self.started:.1f}s {message}", flush=True)
@@ -461,7 +487,7 @@ async def stream_express_content(models, *, model, contents, config, trace=None,
                     has_body = False
                     for candidate in frame.candidates or []:
                         parts = getattr(candidate.content, "parts", None) or []
-                        diagnostics.observe_reply_tool(parts)
+                        diagnostics.observe_reply_tool(parts, getattr(candidate, "index", None) or 0)
                         has_body |= _has_body(parts)
                     if has_body:
                         diagnostics.observe_body(quiet=True)
@@ -520,7 +546,7 @@ async def stream_express_content(models, *, model, contents, config, trace=None,
                     prior_checkpoint = checkpoint
                     for candidate in frame.candidates or []:
                         parts = getattr(candidate.content, "parts", None) or []
-                        trace.observe_reply_tool(parts)
+                        trace.observe_reply_tool(parts, getattr(candidate, "index", None) or 0)
                         if not received_payload and (parts or candidate.continuation_token):
                             received_payload = True
                             trace.generated_hops += 1
