@@ -1,6 +1,7 @@
 from collections import OrderedDict
 from functools import partial
 import re
+from urllib.parse import urlsplit
 from typing import Any, Optional, Tuple
 
 import google.genai
@@ -150,6 +151,18 @@ def create_express_genai_client(
     return client
 
 
+def _endpoint_host(client: Any, requested: Optional[str] = None) -> str:
+    # A custom base URL can contain credentials, a secret path or a query.
+    options = getattr(getattr(client, "_api_client", None), "_http_options", None)
+    url = getattr(options, "base_url", None) or requested or app_config.VERTEX_BASE_URL
+    if not url:
+        return "aiplatform.googleapis.com"
+    try:
+        return urlsplit(str(url)).hostname or "自定义端点"
+    except ValueError:
+        return "自定义端点"
+
+
 def _log_resolved_endpoint(client: Any) -> None:
     global _ENDPOINT_LOGGED
     if _ENDPOINT_LOGGED:
@@ -163,10 +176,20 @@ def _log_resolved_endpoint(client: Any) -> None:
         scope = "全局端点（URL 无 location 段）" if base_url == "https://aiplatform.googleapis.com/" \
             else "自定义/区域端点"
         mode_tag = "Enterprise/Vertex AI" if is_vertex else "Developer API"
-        print(f"🌐 [上游端点] 标准模式解析结果（{mode_tag}）：base_url={base_url} api_version={api_version} "
+        print(f"🌐 [上游端点] 标准模式解析结果（{mode_tag}）：endpoint={_endpoint_host(client)} api_version={api_version} "
               f"project={api.project} location={api.location} → {scope}。")
-    except Exception as e:
-        print(f"⚠️ [上游端点] 读取端点解析结果失败（不影响调用）：{e}")
+    except Exception:
+        print("⚠️ [上游端点] 读取端点解析结果失败（不影响调用）。")
+
+
+def resolve_express_base_url(location: str) -> Optional[str]:
+    """Use Google's regional endpoint only for a validated, project-bound route."""
+    loc = str(location or "").strip().lower()
+    if app_config.VERTEX_BASE_URL or loc == "global" or not app_config.is_valid_region(loc):
+        return None
+    if loc in ("us", "eu"):
+        return f"https://aiplatform.{loc}.rep.googleapis.com/"
+    return f"https://{loc}-aiplatform.googleapis.com/"
 
 
 def resolve_express_model_path(base_model_name: str, settings: dict,
@@ -174,8 +197,8 @@ def resolve_express_model_path(base_model_name: str, settings: dict,
     if base_model_name.startswith(("projects/", "publishers/", "models/")):
         return base_model_name
 
-    location = str(settings.get("express_location", "") or "").strip()
-    if not location:
+    location = str(settings.get("express_location", "") or "").strip().lower()
+    if not app_config.is_valid_region(location):
         return base_model_name
 
     # 严格只使用当前 Key 自身绑定的 Project ID，不借用 Cookie 通道的全局 Project ID（防跨号 403）
@@ -376,19 +399,26 @@ class ExpressSDKUpstream(BaseUpstream):
         model_to_call = resolve_express_model_path(
             base_model_name, ctx["inj_settings"], key_project_id=key_record.get("project_id", "")
         )
-        def make_client(priority: bool = False) -> Any:
-            http_options = get_http_options(timeout_ms=timeout_minutes * 60_000, priority_paygo=priority)
+        pinned = model_to_call != base_model_name
+        location = str(ctx["inj_settings"].get("express_location") or "").strip().lower() if pinned else ""
+        base_url = resolve_express_base_url(location)
+
+        def make_client(priority: bool = False, endpoint: Optional[str] = None) -> Any:
+            http_options = get_http_options(base_url=endpoint, timeout_ms=timeout_minutes * 60_000, priority_paygo=priority)
             return create_express_genai_client(api_key=express_api_key, http_options=http_options)
 
         priority = (app_state.get_setting("express_priority_paygo", False) is True
                     and "/locations/global/" in model_to_call)
-        client_to_use = make_client(priority)
+        client_to_use = make_client(priority, base_url)
         _log_resolved_endpoint(client_to_use)
-        if model_to_call != base_model_name:
-            print(f"🌐 [上游端点] Key #{key_record.get('index', 0) + 1} 已钉定 location：{model_to_call}")
+        host = _endpoint_host(client_to_use, base_url)
+        if pinned:
+            print(f"🌐 [上游端点] Key #{key_record.get('index', 0) + 1} 已钉定 location：{model_to_call} | endpoint={host}")
 
         return {
             "client": client_to_use,
+            "endpoint": host,
+            "effective_location": location,
             "model_to_call": model_to_call,
             "fallback_model": (base_model_name if model_to_call != base_model_name else None),
             "fallback_client_factory": make_client,

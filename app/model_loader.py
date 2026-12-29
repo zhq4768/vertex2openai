@@ -70,6 +70,11 @@ def _clean_capabilities_dict(raw: object) -> Dict[str, Any]:
         ars = [str(a).strip() for a in raw["image_aspect_ratios"] if isinstance(a, str) and a.strip()]
         if ars:
             out["image_aspect_ratios"] = ars
+    if isinstance(raw.get("express_locations"), list):
+        locations = (loc.strip().lower() for loc in raw["express_locations"] if isinstance(loc, str))
+        valid = list(dict.fromkeys(loc for loc in locations if app_config.is_valid_region(loc)))
+        if valid:
+            out["express_locations"] = valid
     if isinstance(raw.get("family"), str) and raw["family"].strip():
         out["family"] = raw["family"].strip().lower()
     return out

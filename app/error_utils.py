@@ -354,8 +354,33 @@ def is_express_auth_or_billing_error(e: Exception, err_code: int) -> bool:
     )
 
 
+def is_location_unsupported_error(err: Any) -> bool:
+    """Only remember model/region failures, never congestion, access or missing user resources."""
+    code = getattr(err, "code", None) or getattr(err, "status_code", None)
+    if code is not None and str(code) not in ("400", "404"):
+        return False
+    e = str(err).lower()
+    if any(word in e for word in ("billing", "permission denied", "permission_denied", "no access",
+                                   "cachedcontents/", "cached_content", "continuation token", "unauthenticated")):
+        return False
+    if "invalid hostname" in e or "unsupported location" in e:
+        return True
+    if re.search(r"\b(?:location|region)\b[\s:=]*['\"\x60]?[a-z0-9-]{0,40}['\"\x60]?"
+                 r"\s+(?:is\s+)?(?:not supported|unsupported|not available)\b", e):
+        return True
+    if re.search(r"\bnot (?:available|supported) in (?:this |the )?(?:location|region)\b", e):
+        return True
+    missing = str(code) == "404" or "not found" in e or "404" in e
+    return missing and ("publisher model" in e or "/publishers/google/models/" in e)
+
+
 def is_location_pin_failure(err: Any) -> bool:
     """错误是否像"钉定的 projects/locations 路径不对"（而非模型或网络本身的问题）。"""
+    code = getattr(err, "code", None) or getattr(err, "status_code", None)
+    if code is not None and str(code) not in ("400", "403", "404"):
+        return False
+    if is_location_unsupported_error(err):
+        return True
     e = str(err).lower()
     if "requires billing" in e or "billing to be enabled" in e:
         return True

@@ -1,5 +1,6 @@
 """Offline checks for the model catalogue and Tavern-specific overrides."""
 import asyncio
+import json
 from pathlib import Path
 from types import SimpleNamespace
 import sys
@@ -15,6 +16,64 @@ import model_loader as loader
 
 
 class ModelTests(unittest.TestCase):
+    def test_express_locations_in_bundled_catalogue(self):
+        path = Path(__file__).resolve().parents[1] / "vertexModels.json"
+        config = loader._normalize_models_config(json.loads(path.read_text(encoding="utf-8")))
+        cases = {
+            "publishers/google/models/gemini-helium-search-think-xhigh": ["global", "us"],
+            "gemini-4-neon-think-high-search": ["global", "us", "eu"],
+            "gemini-4-carbon": ["global", "us", "eu"],
+            "gemini-4-argon": ["global", "us", "eu", "europe-west2", "asia-southeast1"],
+            "gemini-3.8-flash": ["global", "us", "eu", "asia-northeast1", "northamerica-northeast1"],
+            "gemini-3.5-flash-lite": ["global", "asia-south1"],
+            "gemini-3-pro-image-4k": ["global"],
+            "gemini-unknown": None,
+            "gemini-unknown-image": None,
+        }
+        with patch.object(loader, "_model_cache", config):
+            for name, expected in cases.items():
+                with self.subTest(name=name):
+                    self.assertEqual(mc.get_profile(name)["express_locations"], expected)
+                    self.assertEqual(mc.capabilities_summary(name)["express_locations"], expected)
+            self.assertTrue(all(mc.get_profile(model)["express_locations"] for model in config["models"]))
+
+    def test_model_overrides_group_and_invalid_values_are_ignored(self):
+        config = loader._normalize_models_config({
+            "categories": [{
+                "models": ["gemini-4-a", "gemini-4-b"],
+                "capabilities": {"express_locations": [" Global ", "US", "us", None, 1, "", "bad/url"]},
+            }],
+            "model_capabilities": {
+                "gemini-4-a": {"express_locations": ["eu", "ASIA-SOUTH1", "asia-south1"]},
+                "gemini-4-b": {"express_locations": ["us.OTHER", "aa-123", {"eu": True}]},
+                "gemini-4-c": {"express_locations": "us"},
+                "gemini-4-d": {"express_locations": []},
+            },
+        })
+        with patch.object(loader, "_model_cache", config):
+            self.assertEqual(mc.get_profile("gemini-4-a")["express_locations"], ["eu", "asia-south1"])
+            mc.capabilities_summary("gemini-4-b")["express_locations"].clear()
+            self.assertEqual(mc.get_profile("gemini-4-b")["express_locations"], ["global", "us"])
+            self.assertIsNone(mc.get_profile("gemini-4-c")["express_locations"])
+            self.assertIsNone(mc.get_profile("gemini-4-d")["express_locations"])
+
+    def test_location_only_override_preserves_template_and_local_precedence(self):
+        remote = loader._normalize_models_config({
+            "models": ["gemini-foo"],
+            "default_capabilities": {"max_nonstream_output_tokens": 32100},
+            "model_capabilities": {"gemini-foo": {"express_locations": ["global"]}},
+        })
+        local = loader._normalize_models_config({
+            "models": ["gemini-foo"],
+            "model_capabilities": {"gemini-foo": {"express_locations": ["eu"]}},
+        })
+        with patch.object(loader, "_model_cache", loader._merge_configs(remote, local)):
+            profile = mc.get_profile("gemini-foo")
+            self.assertEqual(profile["max_nonstream_output_tokens"], 32100)
+            self.assertEqual(profile["express_locations"], ["eu"])
+        with patch.object(loader, "_model_cache", loader._normalize_models_config({"models": ["gemini-foo"]})):
+            self.assertIsNone(mc.get_profile("gemini-foo")["express_locations"])
+
     def test_helium_and_existing_decode_budgets(self):
         with patch.object(loader, "_model_cache", None):
             name = "gemini-helium"
@@ -54,10 +113,13 @@ class CatalogueTests(unittest.IsolatedAsyncioTestCase):
 
         def serve(request):
             requests.append(request)
-            if len(requests) == 1:
-                return httpx.Response(200, json={"models": ["gemini-catalogue-test"]},
-                                      headers={"ETag": '"v1"'})
-            return httpx.Response(304)
+            if len(requests) == 2:
+                return httpx.Response(304)
+            regions = ["us"] if len(requests) == 1 else ["eu"]
+            return httpx.Response(200, json={
+                "models": ["gemini-catalogue-test"],
+                "model_capabilities": {"gemini-catalogue-test": {"express_locations": regions}},
+            }, headers={"ETag": '"v1"' if len(requests) == 1 else '"v2"'})
 
         client = httpx.AsyncClient
         transport = httpx.MockTransport(serve)
@@ -73,6 +135,9 @@ class CatalogueTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(requests[-1].headers["if-none-match"], '"v1"')
             self.assertIn("gemini-catalogue-test", await loader.get_express_models())
             self.assertIn("gemini-helium", await loader.get_express_models())
+            self.assertEqual(mc.get_profile("gemini-catalogue-test")["express_locations"], ["us"])
+            self.assertTrue(await loader.ensure_models_config_fresh(0))
+            self.assertEqual(mc.get_profile("gemini-catalogue-test")["express_locations"], ["eu"])
 
     async def test_local_fallback_shortens_refresh_window(self):
         with (patch.multiple(loader, _model_cache={}, _last_refresh_mono=100.0,

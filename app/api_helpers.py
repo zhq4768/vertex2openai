@@ -15,6 +15,7 @@ from google.genai import types
 from google.genai.errors import APIError
 
 from models import OpenAIRequest
+from express_regions import RegionPlan
 from express_resume import (
     NATIVE_STREAM_BUDGET,
     TAVERN_MAX_EXTRA_SEGMENTS,
@@ -51,6 +52,7 @@ from error_utils import (
     is_retryable_exception,
     is_express_auth_or_billing_error,
     is_location_pin_failure,
+    is_location_unsupported_error,
     _emit_credential_invalid_warning,
 )
 from call_tracker import (
@@ -1603,28 +1605,32 @@ async def execute_unified_completion(
             tracker.finalize_error(getattr(init_err_resp, "status_code", 400), "请求参数校验失败", preflight=True)
             return init_err_resp
 
-    # Per-request state. Switching only happens in the outer, pre-output retry loop.
-    settings = (express_ctx or {}).get("inj_settings", {})
-    primary_region = str(settings.get("express_location", "") or "").strip()
-    try:
-        backups = app_config.fallback_regions(settings.get("express_location_fallbacks", ""))
-    except ValueError:
-        backups = []
-    region_pool = [primary_region] + [r for r in backups if r != primary_region]
-    region_index = 0
-    congested_keys: set[str] = set()
     pinned_keys = {t["id"] for t in base_targets if t["channel"] == "express"
-                   and (t.get("key_record") or {}).get("project_id")}
-    cfg = (express_ctx or {}).get("gen_config_dict", {})
-    if (forced_target or not primary_region or "/" in (express_ctx or {}).get("base_model_name", "")
-            or cfg.get("cached_content") or cfg.get("cachedContent") or cfg.get("continuation_token")
-            or getattr(request_obj, "cached_content", None) or getattr(request_obj, "cachedContent", None)):
-        region_pool = [primary_region]
+                   and str((t.get("key_record") or {}).get("project_id") or "").strip()}
+    regions = RegionPlan(express_ctx or {}, request_obj,
+                         locked=forced_target or disable_retries or not pinned_keys)
 
-    def _regional_context(ctx, target):
-        if not region_index or target["id"] not in pinned_keys:
-            return ctx
-        return {**ctx, "inj_settings": {**ctx["inj_settings"], "express_location": region_pool[region_index]}}
+    def _build_spec(ctx, target, minutes):
+        return express_upstream.build_key_call_spec(
+            regions.context(ctx, target["id"] in pinned_keys), target["key_record"], timeout_minutes=minutes,
+        )
+
+    def _retry_pin(exc, spec, ctx, target, minutes):
+        """Only called before data arrives. A bare spec cannot fall back a second time."""
+        fallback = spec.get("fallback_model")
+        if (not fallback or regions.locked or target["id"] not in pinned_keys
+                or tracker.is_live_aborted() or not is_location_pin_failure(exc)):
+            return None
+        if is_location_unsupported_error(exc):
+            failed = regions.current
+            alternative = regions.unsupported()
+            if alternative:
+                print(f"🌐 [区域不可用] {failed} 暂不可用，30 分钟内优先跳过，本次改用 {alternative}。")
+                _note_target_meta(target)
+                return _build_spec(ctx, target, minutes)
+        print("↩️ [上游端点回退] 已绑定的模型路径不可用，退回默认路由重试一次。")
+        _note_target_meta(target, actual_location="默认")
+        return {"model_to_call": fallback, "client": spec["fallback_client_factory"]()}
 
     dead_targets: set[str] = set()
     cursor = 0
@@ -1666,12 +1672,12 @@ async def execute_unified_completion(
         max_retries = 0
     is_image_request = mc.get_profile(request_obj.model)["is_image"]
 
-    def _note_target_meta(t: dict, **extra: Any) -> None:
+    def _note_target_meta(t: dict, *, actual_location=None, **extra: Any) -> None:
         if result_meta is None:
             return
         krec = t.get("key_record") or {}
         loc_v = (
-            (region_pool[region_index] if t["id"] in pinned_keys and primary_region else "默认")
+            (regions.current if t["id"] in pinned_keys and regions.primary else "默认")
             if t.get("channel") == "express"
             else "Studio"
         )
@@ -1680,7 +1686,7 @@ async def execute_unified_completion(
             cred_short=_short_cred_name(t),
             cred_label=t.get("label", ""),
             project_id=(krec.get("project_id") or "") if t.get("channel") == "express" else (cookie_pid or ""),
-            location=loc_v,
+            location=actual_location or loc_v,
             attempts=int(result_meta.get("attempts") or 0) + 1,
             **extra,
         )
@@ -1695,27 +1701,22 @@ async def execute_unified_completion(
         upstream_retry_after: Optional[float] = None,
     ) -> Optional[float]:
         """限流与服务不可用按连续失败退避，其他失败沿用凭证轮换间隔。"""
-        nonlocal congestion_retries, region_index
+        nonlocal congestion_retries
         tried_target_ids_in_cycle.add(target_cur["id"])
         if err_code in (429, 503):
             if upstream_retry_after is not None and upstream_retry_after > MAX_AUTOMATIC_RETRY_WAIT:
                 print(f"⏳ [自动重试] HTTP {err_code} · 上游要求等待 {upstream_retry_after:.1f}s，"
                       f"超过自动等待上限 {MAX_AUTOMATIC_RETRY_WAIT}s，结束本轮请求。")
                 return None
-            if len(region_pool) > 1 and target_cur["id"] in pinned_keys:
-                congested_keys.add(target_cur["id"])
-                active = pinned_keys - dead_targets
-                if active and active <= congested_keys:
-                    congested_keys.clear()
-                    region_index = (region_index + 1) % len(region_pool)
-                    print(f"🌐 [区域切换] 本轮绑定项目的凭证均遇到 429/503，下次标准请求使用 {region_pool[region_index]}。")
+            if regions.on_congestion(target_cur["id"], pinned_keys - dead_targets):
+                print(f"🌐 [区域切换] 本轮绑定项目的凭证均遇到 429/503，下次标准请求使用 {regions.current}。")
             delay = exponential_retry_delay(
                 base_sec, congestion_retries, multiplier=backoff_multiplier, ceiling=backoff_ceiling,
             )
             congestion_retries += 1
             return max(round(delay, 2), upstream_retry_after or 0)
 
-        congested_keys.discard(target_cur["id"])
+        regions.congested.discard(target_cur["id"])
         congestion_retries = 0
         if target_nxt["id"] not in tried_target_ids_in_cycle:
             return round(random.uniform(0.30, 0.60), 2)
@@ -1798,13 +1799,9 @@ async def execute_unified_completion(
                             else express_timeout_key
                         )
                         timeout_minutes = app_state.get_generation_timing(timeout_key)
-                        spec = express_upstream.build_key_call_spec(
-                            _regional_context(ctx, target), target["key_record"], timeout_minutes=timeout_minutes,
-                        )
+                        spec = _build_spec(ctx, target, timeout_minutes)
                         current_client = spec["client"]
                         model_to_call = spec["model_to_call"]
-                        fallback_model = spec["fallback_model"]
-                        fallback_client_factory = spec["fallback_client_factory"]
                         prefill_text = ctx["prefill_text"]
                         exp_req_obj = ctx["request_obj"]
                         synth_tool_name = ctx.get("synthetic_tool_name", "")
@@ -1834,7 +1831,7 @@ async def execute_unified_completion(
                                 raw_gemini_response = None
                                 unary_cfg = strip_stream_fc_args_from_config(gen_config_dict)
                                 fake_call_t0 = time.monotonic()
-                                for _pin_try in range(2):
+                                for _pin_try in range(len(regions.pool) + 1):
                                     fake_call_t0 = time.monotonic()
                                     tracker.note_output_budget(unary_cfg.get("max_output_tokens"))
                                     tracker.unary_long_decode = unary_cfg.get("automatic_continuation") is True
@@ -1865,20 +1862,11 @@ async def execute_unified_completion(
                                         sampler.add(extract_gemini_chunk_debug_dict(raw_gemini_response))
                                         break
                                     except Exception as e_pin:
-                                        if (
-                                            _pin_try == 0
-                                            and fallback_model
-                                            and model_to_call != fallback_model
-                                            and is_location_pin_failure(e_pin)
-                                        ):
-                                            _, pin_msg = extract_upstream_error(e_pin)
-                                            print(f"↩️ [上游端点回退] [{target['label']}] 钉定路径 {model_to_call} 失败（{pin_msg[:600]}），"
-                                                  f"立即退回默认路由 {fallback_model} 重试一次。")
-                                            model_to_call = fallback_model
-                                            tracker.note_route(model_to_call, synth_tool_name)
-                                            current_client = fallback_client_factory()
-                                            continue
-                                        raise
+                                        spec = _retry_pin(e_pin, spec, ctx, target, timeout_minutes)
+                                        if not spec:
+                                            raise
+                                        model_to_call, current_client = spec["model_to_call"], spec["client"]
+                                        tracker.note_route(model_to_call, synth_tool_name)
                                 fake_unary_elapsed = max(0.0, time.monotonic() - fake_call_t0)
                                 if tracker.raw_finish_reason == "CONTINUATION":
                                     raise _IncompleteUnaryLongDecode("Long Decode 续传中断：未收到 Google 的最终一元响应。")
@@ -2028,7 +2016,7 @@ async def execute_unified_completion(
                                             return
                                         await asyncio.sleep(min(remaining, 0.25))
 
-                                for _pin_try in range(4 + (TAVERN_MAX_EXTRA_SEGMENTS if text_continuation else 0)):
+                                for _pin_try in range(3 + len(regions.pool) + (TAVERN_MAX_EXTRA_SEGMENTS if text_continuation else 0)):
                                     stream_gen_obj = None
                                     received_any_stream_chunk = False
                                     suppress_dup_reasoning = emitted_reasoning_any
@@ -2597,21 +2585,14 @@ async def execute_unified_completion(
                                             )
                                             active_stream_cfg = _stripped_s_cfg
                                             continue
-                                        if (
-                                            _pin_try == 0
-                                            and not has_yielded_visible_body
-                                            and fallback_model
-                                            and model_to_call != fallback_model
-                                            and is_location_pin_failure(e_pin_stream)
-                                        ):
-                                            _, pin_msg = extract_upstream_error(e_pin_stream)
-                                            print(f"↩️ [上游端点回退] [{target['label']}] 钉定路径 {model_to_call} 失败（{pin_msg[:600]}），"
-                                                  f"立即退回默认路由 {fallback_model} 重试一次。")
-                                            model_to_call = fallback_model
-                                            tracker.note_route(model_to_call, synth_tool_name)
-                                            current_client = fallback_client_factory()
-                                            continue
-                                        raise
+                                        if (received_any_stream_chunk or has_yielded_output or has_yielded_visible_body
+                                                or continuing_text or diagnostics.last_request_resumed):
+                                            raise
+                                        spec = _retry_pin(e_pin_stream, spec, ctx, target, timeout_minutes)
+                                        if not spec:
+                                            raise
+                                        model_to_call, current_client = spec["model_to_call"], spec["client"]
+                                        tracker.note_route(model_to_call, synth_tool_name)
                                     finally:
                                         if stream_gen_obj is not None and hasattr(stream_gen_obj, "aclose"):
                                             try:
@@ -2870,11 +2851,9 @@ async def execute_unified_completion(
                     else "express_unary_timeout_minutes"
                 )
                 timeout_minutes = app_state.get_generation_timing(timeout_key)
-                spec = express_upstream.build_key_call_spec(_regional_context(ctx, target), target["key_record"], timeout_minutes=timeout_minutes)
+                spec = _build_spec(ctx, target, timeout_minutes)
                 current_client = spec["client"]
                 model_to_call = spec["model_to_call"]
-                fallback_model = spec["fallback_model"]
-                fallback_client_factory = spec["fallback_client_factory"]
                 gen_config_dict = ctx["gen_config_dict"]
                 prefill_text = ctx["prefill_text"]
                 exp_req_obj = ctx["request_obj"]
@@ -2890,7 +2869,7 @@ async def execute_unified_completion(
                     tracker.note_output_budget(unary_cfg.get("max_output_tokens"))
                     tracker.unary_long_decode = unary_cfg.get("automatic_continuation") is True
                     ns_call_t0 = time.monotonic()
-                    for _pin_try in range(2):
+                    for _pin_try in range(len(regions.pool) + 1):
                         ns_call_t0 = time.monotonic()
                         call_task = asyncio.create_task(
                             current_client.aio.models.generate_content(
@@ -2923,20 +2902,11 @@ async def execute_unified_completion(
                             tracker.finalize_cancelled(partial_output=False)
                             raise
                         except Exception as e_pin_call:
-                            if (
-                                _pin_try == 0
-                                and fallback_model
-                                and model_to_call != fallback_model
-                                and is_location_pin_failure(e_pin_call)
-                            ):
-                                _, pin_msg = extract_upstream_error(e_pin_call)
-                                print(f"↩️ [上游端点回退] [{target['label']}] 钉定路径 {model_to_call} 失败（{pin_msg[:600]}），"
-                                      f"立即退回默认路由 {fallback_model} 重试一次。")
-                                model_to_call = fallback_model
-                                tracker.note_route(model_to_call, synth_tool_name)
-                                current_client = fallback_client_factory()
-                                continue
-                            raise
+                            spec = _retry_pin(e_pin_call, spec, ctx, target, timeout_minutes)
+                            if not spec:
+                                raise
+                            model_to_call, current_client = spec["model_to_call"], spec["client"]
+                            tracker.note_route(model_to_call, synth_tool_name)
                     ns_unary_elapsed = max(0.0, time.monotonic() - ns_call_t0)
 
                     if hasattr(response_obj_call, "prompt_feedback") and \

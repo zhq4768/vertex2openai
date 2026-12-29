@@ -366,6 +366,11 @@ async def update_settings_api(request: Request, _auth: bool = Depends(require_au
         patch = {}
     if not isinstance(patch, dict):
         return JSONResponse(status_code=400, content={"error": "请求体必须是 JSON 对象。"})
+    if "express_location" in patch:
+        region = patch["express_location"]
+        if not isinstance(region, str) or (region.strip() and not config.is_valid_region(region.strip().lower())):
+            return JSONResponse(status_code=400, content={"error": "目标部署区域无效。"})
+        patch["express_location"] = region.strip().lower()
     if "express_location_fallbacks" in patch:
         try:
             patch["express_location_fallbacks"] = ", ".join(config.fallback_regions(patch["express_location_fallbacks"]))
@@ -691,7 +696,7 @@ def _build_lab_inspect_summary(body: LabRequestBody) -> Dict[str, Any]:
     use_stream_fc = bool(sandbox.enabled and real_stream and supports_stream_fc_args(base_model))
 
     forced_target, disable_retries, target_err, target_human = _resolve_lab_target(body.target)
-    loc = str(eff.get("express_location") or "global").strip() or "默认"
+    loc = str(eff.get("express_location", "global") or "").strip() or "默认"
 
     if forced_target is not None:
         use_cookie = forced_target["channel"] == "cookie"

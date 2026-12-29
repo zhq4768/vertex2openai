@@ -1001,10 +1001,11 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
     async def run_stream(self, sequences, *, output_limit=None, record_sink=None, model_settings=None,
                          timings=None, stream=True, fake_stream=False, expect_timeout_minutes=10,
                          request_fields=None, outbound=None, expect_client_builds=None, sdk_models=None,
-                         retry_settings=(1, 0), key_count=1, attempted_regions=None):
+                         retry_settings=(1, 0), key_count=1, attempted_regions=None, real_routing=False):
         import httpx
         from fastapi import FastAPI
         import routes.chat_api as chat
+        import upstreams.express_sdk as express
         import resumable
         from auth import get_api_key
         from logger import CallRecorder
@@ -1060,6 +1061,7 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
         settings = {"fake_streaming": fake_stream, "cross_channel_fallback": False, **(timings or {})}
         spec = {"client": client, "model_to_call": payload["model"], "fallback_model": None,
                 "fallback_client_factory": None}
+        builder = chat.express_upstream.build_key_call_spec if real_routing else None
         with patch.object(api_helpers, "get_retry_settings", return_value=retry_settings), \
              patch.object(api_helpers.app_state, "get_effective_settings", return_value=model_settings or {}), \
              patch.object(api_helpers.app_state, "get_setting", side_effect=lambda key, default=None: settings.get(key, default)), \
@@ -1067,7 +1069,8 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
              patch.object(chat, "resumable_store", store), \
              patch.object(resumable, "resumable_store", store), \
              patch.object(call_tracker, "call_recorder", recorder), \
-             patch.object(chat.express_upstream, "build_key_call_spec", return_value=spec) as build_spec:
+             patch.object(express, "create_express_genai_client", return_value=client), \
+             patch.object(chat.express_upstream, "build_key_call_spec", side_effect=builder, return_value=spec) as build_spec:
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://offline") as http:
                 response = await http.post("/v1/chat/completions", json=payload)
         self.assertEqual(response.status_code, 200, response.text)
@@ -1086,6 +1089,58 @@ class SDKTests(unittest.IsolatedAsyncioTestCase):
         for bad in ("us,eu,global", "../x", 42, "us/x", "x x"):
             with self.assertRaises(ValueError):
                 fallback_regions(bad)
+
+    async def test_unsupported_region_switches_and_memoizes_in_three_modes(self):
+        import express_regions as er
+        from google.genai.errors import ClientError
+        settings = {"express_location": "global", "express_location_fallbacks": "us, eu"}
+        for stream, fake in [(True, False), (False, False), (True, True)]:
+            with self.subTest(stream=stream, fake=fake), patch.object(er, "_unsupported", {}):
+                options = dict(stream=stream, fake_stream=fake, model_settings=settings, real_routing=True)
+                attempts = []
+                _, reply = await self.run_stream([
+                    [ClientError(404, {"message":"Publisher Model not found"})],
+                    [ClientError(400, {"message":"Invalid hostname"})],
+                    [self.sdk_chunk("routed", "STOP")],
+                ], **options, attempted_regions=attempts)
+                self.assertIn("routed", reply)
+                self.assertEqual(attempts, ["global", "us", "eu"])
+                again = []
+                await self.run_stream([[self.sdk_chunk("cached", "STOP")]], **options, attempted_regions=again)
+                self.assertEqual(again, ["eu"])
+                self.assertEqual(settings["express_location"], "global")
+
+    async def test_unavailable_regions_fall_back_once_and_never_replay_started_stream(self):
+        import express_regions as er
+        from google.genai.errors import ClientError
+        error = ClientError(404, {"message":"Publisher Model not found"})
+        settings = {"express_location": "global", "express_location_fallbacks": "us"}
+        with patch.object(er, "_unsupported", {}):
+            outbound = []
+            calls, text = await self.run_stream([[error], [error], [self.sdk_chunk("bare", "STOP")]],
+                outbound=outbound, model_settings=settings, real_routing=True, expect_client_builds=2)
+            self.assertEqual(calls, 3)
+            self.assertIn("bare", text)
+            self.assertEqual(outbound[-1]["model"], "gemini-4-argon")
+        with patch.object(er, "_unsupported", {}):
+            calls, text = await self.run_stream([[self.sdk_chunk("sent"), error]],
+                model_settings=settings, real_routing=True, expect_client_builds=1)
+            self.assertEqual(calls, 1)
+            self.assertIn("sent", text)
+            self.assertFalse(er._unsupported)
+
+    async def test_model_filter_preselects_first_valid_region_without_mutating_settings(self):
+        import express_regions as er
+        settings = {"express_location": "us-central1", "express_location_fallbacks": "us, eu"}
+        with patch.object(er, "_unsupported", {}), patch.object(er.mc, "get_profile",
+                wraps=er.mc.get_profile) as lookup:
+            profile = dict(lookup("gemini-4-argon"), express_locations=["us", "eu"])
+            lookup.return_value = profile
+            attempts = []
+            await self.run_stream([[self.sdk_chunk("first", "STOP")]], attempted_regions=attempts,
+                model_settings=settings, real_routing=True)
+            self.assertEqual(attempts, ["us"])
+            self.assertEqual(settings["express_location"], "us-central1")
 
     async def test_backup_regions_require_full_key_cycle_in_all_modes(self):
         from google.genai.errors import ClientError, ServerError

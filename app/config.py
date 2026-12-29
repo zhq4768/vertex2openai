@@ -52,12 +52,19 @@ EXPERIMENT_FLAGS = _settings.EXPERIMENT_FLAGS
 # 控制台可调的运行时默认值（可在大盘热更新，持久化到 web_state.json）
 # 优先级：单次请求 > 模型专属 > 控制台全局默认 > 代码内置兜底
 # ============================================================
+def is_valid_region(value: str) -> bool:
+    """Accept only region IDs suitable for both a resource path and a Google host."""
+    return isinstance(value, str) and bool(re.fullmatch(
+        r"global|us|eu|[a-z]{2,12}-[a-z]{2,16}[0-9]{1,2}", value
+    ))
+
+
 def fallback_regions(value: str) -> list[str]:
     if not isinstance(value, str):
         raise ValueError("备用区域须用逗号分隔。")
     regions = list(dict.fromkeys(v.strip().lower() for v in value.replace("，", ",").split(",") if v.strip()))
-    if len(regions) > 2 or any(not re.fullmatch(r"global|us|eu|[a-z]{2,12}-[a-z]{2,16}[0-9]{1,2}", r) for r in regions):
-        raise ValueError("最多两个备用区域，例如 us-central1, europe-west4。")
+    if len(regions) > 2 or any(not is_valid_region(r) for r in regions):
+        raise ValueError("最多两个备用区域，例如 us, eu。")
     return regions
 
 

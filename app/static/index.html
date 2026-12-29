@@ -1014,6 +1014,10 @@
                     <select id="express_location" class="field-select select-region" onchange="onParamChange()">
                       <option value="global">global（默认·推荐）</option>
                       <option value="">默认（后端自选）</option>
+                      <optgroup label="多区域">
+                        <option value="us">us（美国多区域）</option>
+                        <option value="eu">eu（欧盟多区域）</option>
+                      </optgroup>
                       <optgroup label="美国">
                         <option value="us-central1">us-central1（爱荷华）</option>
                         <option value="us-east1">us-east1（南卡）</option>
@@ -1054,9 +1058,9 @@
                     </select>
                   </div>
                   <div class="field-group">
-                    <label class="field-label" for="express_location_fallbacks">429 / 503 备用区域（可选）</label>
-                    <input class="field-input" id="express_location_fallbacks" placeholder="留空关闭，例如 us-central1, europe-west4" onchange="onParamChange()" />
-                    <div class="setting-desc">最多两个，逗号分隔。绑定项目的 Key 都拥堵后，在剩余重试次数内换区。只填支持该模型且允许发送数据的区域。续接保持原区。</div>
+                    <label class="field-label" for="express_location_fallbacks">备用区域（可选）</label>
+                    <input class="field-input" id="express_location_fallbacks" placeholder="留空关闭，例如 us, eu" onchange="onParamChange()" />
+                    <div class="setting-desc">最多两个，逗号分隔。所有绑定项目的 Key 都遇到 429 / 503 后，在剩余重试次数内换区。模型不支持的区域会被跳过。只填允许发送数据的区域，续接保持原区。</div>
                   </div>
                   <div class="setting-row">
                     <div class="setting-info">
@@ -1066,7 +1070,7 @@
                     <span class="switch"><input type="checkbox" id="express_priority_paygo" onchange="onParamChange()" /><span class="switch-track" aria-hidden="true"></span></span>
                   </div>
                   <div id="h_loc" class="help-drawer">
-                    决定 Express 标准模式请求钉定到哪个区域，优先使用当前选中 Key 自有的 Project ID 拼装完整资源路径；若钉定路径失败会自动回退裸模型名重试一次。
+                    绑定项目后，区域同时决定模型路径和 Google 请求域名。自定义上游地址保持不变。仅在已配置的候选区域中筛选，区域不支持该模型时记忆 30 分钟。无可选区域时保留主区。普通请求在区域路径失效且无备用时，仍可退回默认路由一次。
                     <div><span class="help-code" translate="no">express_location</span></div>
                   </div>
                 </div>

@@ -155,6 +155,8 @@ def _merge_capability_dict(profile: Dict[str, Any], ov: Dict[str, Any]) -> Dict[
         prof["image_sizes"] = set(ov["image_sizes"])
     if "image_aspect_ratios" in ov:
         prof["image_aspect_ratios"] = set(ov["image_aspect_ratios"])
+    if ov.get("express_locations"):
+        prof["express_locations"] = list(ov["express_locations"])
     if "sampling_deprecated" in ov and not prof.get("is_image"):
         allowed = set(prof.get("allowed_sampling", set()))
         if ov["sampling_deprecated"]:
@@ -178,13 +180,12 @@ def _apply_config_capability_override(
     对于未带数字版本号且尚未在分类表中显式声明的新世代元素名模型，可应用顶层 default_capabilities 默认模板。
     """
     ov = get_cached_model_capability_override(name)
-    if ov:
-        return _merge_capability_dict(profile, ov)
-    if apply_default_template:
+    # 仅新增区域声明时保留未编号模型原有的默认思考、输出预算等能力。
+    if apply_default_template and (not ov or ov.keys() == {"express_locations"}):
         default_ov = get_cached_default_capabilities()
         if default_ov:
-            return _merge_capability_dict(profile, default_ov)
-    return profile
+            profile = _merge_capability_dict(profile, default_ov)
+    return _merge_capability_dict(profile, ov) if ov else profile
 
 
 def get_profile(model_name: str) -> Dict[str, Any]:
@@ -233,6 +234,7 @@ def get_profile(model_name: str) -> Dict[str, Any]:
             "supports_stream_fc_args": False,
             "max_nonstream_output_tokens": None,
             "requires_user_last_turn": True,
+            "express_locations": None,
         }
         return _apply_config_capability_override(profile, name)
 
@@ -289,6 +291,7 @@ def get_profile(model_name: str) -> Dict[str, Any]:
         "max_nonstream_output_tokens": max_nonstream_tokens,
         "max_output_tokens": (_G4_MAX_UNIFIED_TOKENS if major >= 4 else None),
         "requires_user_last_turn": True,
+        "express_locations": None,
     }
     return _apply_config_capability_override(
         profile,
@@ -554,6 +557,7 @@ def capabilities_summary(model_name: str, settings: Optional[Dict[str, Any]] = N
         "image_sizes": sorted(prof.get("image_sizes", set())),
         "supports_search": prof["supports_search"],
         "max_nonstream_output_tokens": prof.get("max_nonstream_output_tokens"),
+        "express_locations": prof.get("express_locations"),
     }
 
 
